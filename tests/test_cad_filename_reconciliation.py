@@ -10,7 +10,7 @@ from unittest.mock import patch
 from core.services.cad_filename_reconciliation import reconcile_filenames
 from core.services.diag_service import DiagService
 from core.services.master_work_service import MasterWorkService
-from setup.migrations import _migration_54
+from setup.migrations import _migration_54, _migration_55
 
 
 class _Repository:
@@ -59,15 +59,19 @@ class FilenameReconciliationTests(unittest.TestCase):
                 CREATE TABLE cad_document_iterations(id INTEGER PRIMARY KEY,cad_document_id INTEGER,revision TEXT,iteration INTEGER,primary_path TEXT,sha256 TEXT);
                 CREATE TABLE cad_item_associations(cad_document_id INTEGER,item_id INTEGER,active INTEGER);
                 CREATE TABLE locks(part_id INTEGER);
-                CREATE TABLE nexus_branches(id TEXT,project_id INTEGER,state TEXT);
+                CREATE TABLE nexus_branches(id TEXT,project_id INTEGER,state TEXT,head_snapshot_id TEXT);
+                CREATE TABLE nexus_branch_items(branch_id TEXT,bom_id INTEGER);
+                CREATE TABLE nexus_branch_snapshots(id TEXT,branch_id TEXT,manifest_json TEXT,manifest_sha256 TEXT);
                 CREATE TABLE commits(project_id INTEGER,cad_document_id INTEGER,part_id INTEGER,status TEXT,filename TEXT);
                 CREATE TABLE bom(id INTEGER PRIMARY KEY,project_id INTEGER,filename TEXT,base_file_name TEXT,drawing TEXT,base_drw_name TEXT);
                 CREATE TABLE nexus_item_events(id INTEGER PRIMARY KEY,project_id INTEGER,bom_id INTEGER,actor_id INTEGER,created_at TEXT,event_type TEXT,title TEXT,note TEXT,branch_id TEXT,snapshot_id TEXT,release_id TEXT,payload_json TEXT);
             """)
             _migration_54(conn)
+            _migration_55(conn)
+            conn.execute("ALTER TABLE cad_documents ADD COLUMN lifecycle_state TEXT")
             conn.execute("INSERT INTO projects VALUES(1,?)", (str(self.root),))
-            conn.execute("INSERT INTO cad_documents VALUES(1,1,'old.prt','Model','old.prt','old','COMPONENT',NULL,NULL,'A',1,'old.prt.5',NULL)")
-            conn.execute("INSERT INTO cad_documents VALUES(2,1,'old.drw','Drawing','old.drw','old','DRAWING',1,NULL,'A',1,'old.drw.2',NULL)")
+            conn.execute("INSERT INTO cad_documents VALUES(1,1,'old.prt','Model','old.prt','old','COMPONENT',NULL,NULL,'A',1,'old.prt.5',NULL,'RELEASED')")
+            conn.execute("INSERT INTO cad_documents VALUES(2,1,'old.drw','Drawing','old.drw','old','DRAWING',1,NULL,'A',1,'old.drw.2',NULL,'RELEASED')")
             conn.execute("INSERT INTO cad_document_iterations VALUES(1,1,'A',1,'old.prt.5',?)", (self.part_hash,))
             conn.execute("INSERT INTO cad_document_iterations VALUES(2,2,'A',1,'old.drw.2',?)", (self.drawing_hash,))
             conn.executemany("INSERT INTO cad_item_associations VALUES(?,?,1)", [(1, 9), (2, 9)])
@@ -84,6 +88,63 @@ class FilenameReconciliationTests(unittest.TestCase):
         with patch("core.repositories.permission_repository.PermissionRepository.user_has_permission", return_value=True):
             return reconcile_filenames(db_name=self.db, project_id=1, actor_id=7, cad_id=1,
                                        names={1: "new.prt", 2: "new.drw"})
+
+    def force_rename(self):
+        with patch("core.repositories.permission_repository.PermissionRepository.user_has_permission", return_value=True):
+            return reconcile_filenames(db_name=self.db, project_id=1, actor_id=7, cad_id=1,
+                                       names={1: "new.prt"}, force=True, reason="Creo rename changed iteration")
+
+    def test_force_adopts_changed_iteration_and_requires_approval(self):
+        from core.services.master_work_service import master_commit_for_part, native_work_state
+        (self.root / "new.prt.5").unlink()
+        digest = self.write_file("new.prt.8", b"changed geometry")
+        result = self.force_rename()
+        self.assertIn("unverified", result["warning"])
+        manifest = MasterWorkService.read_manifest(self.root, db_name=self.db)
+        record = manifest["files"]["new.prt"]
+        self.assertEqual(record["sha256"], digest)
+        self.assertEqual(record["path"], "new.prt.8")
+        self.assertIsNone(record["source_commit_id"])
+        self.assertNotIn("new.prt", manifest["validated_files"])
+        self.assertIn("Unverified", native_work_state(master_commit_for_part([], manifest, 9)))
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute("SELECT lifecycle_state FROM cad_documents WHERE id=1").fetchone()[0], "IN_WORK")
+            self.assertEqual(conn.execute("SELECT primary_path FROM cad_document_iterations WHERE id=1").fetchone()[0], "old.prt.5")
+            self.assertEqual(conn.execute("SELECT filename FROM bom WHERE id=9").fetchone()[0], "new.prt.8")
+        item = {"filename": "new.prt.8", "dest_path": str(self.root / "new.prt.8"), "part_ids": [9]}
+        with patch("config.DB_NAME", self.db):
+            MasterWorkService.publish(self.root, "draft", [item])
+            self.assertTrue(MasterWorkService.read_manifest(self.root)["files"]["new.prt"]["unverified"])
+            item["validated"] = True
+            MasterWorkService.publish(self.root, "approved", [item])
+            approved = MasterWorkService.read_manifest(self.root)
+        self.assertFalse(approved["files"]["new.prt"].get("unverified"))
+        self.assertEqual(approved["validated_files"]["new.prt"]["source_commit_id"], "approved")
+        self.assertEqual(MasterWorkService.read_manifest(self.root, db_name=self.db), approved)
+
+    def test_force_permission_enforced_by_service(self):
+        with patch("core.repositories.permission_repository.PermissionRepository.user_has_permission",
+                   side_effect=lambda user, permission, project: permission == "manage_parts"):
+            with self.assertRaisesRegex(PermissionError, "Master/merge"):
+                reconcile_filenames(db_name=self.db, project_id=1, actor_id=7, cad_id=1,
+                                    names={1: "new.prt"}, force=True, reason="test")
+
+    def test_force_requires_a_reason(self):
+        with patch("core.repositories.permission_repository.PermissionRepository.user_has_permission", return_value=True):
+            with self.assertRaisesRegex(ValueError, "reason"):
+                reconcile_filenames(db_name=self.db, project_id=1, actor_id=7, cad_id=1,
+                                    names={1: "new.prt"}, force=True)
+
+    def test_force_does_not_bypass_related_checkout(self):
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("INSERT INTO locks VALUES(9)")
+        with self.assertRaisesRegex(ValueError, "related Item checkouts"):
+            self.force_rename()
+
+    def test_force_still_requires_existing_new_file(self):
+        (self.root / "new.prt.5").unlink()
+        with self.assertRaisesRegex(ValueError, "No renamed"):
+            self.force_rename()
 
     def test_reconciles_model_and_drawing_and_keeps_unexpected_files_visible(self):
         result = self.reconcile()
@@ -153,14 +214,61 @@ class FilenameReconciliationTests(unittest.TestCase):
                 reconcile_filenames(db_name=self.db, project_id=1, actor_id=7, cad_id=1,
                                     names={1: "old.prt", 2: "old.drw"})
 
-    def test_active_branch_blocks_operation(self):
-        conn = sqlite3.connect(self.db)
-        try:
-            conn.execute("INSERT INTO nexus_branches VALUES('branch',1,'Active')")
-            conn.commit()
-        finally:
-            conn.close()
-        with self.assertRaisesRegex(ValueError, "active or paused Nexus branch"):
+    def add_branch(self, state, *, item_id=None, files=None):
+        encoded = json.dumps({"files": files or {}})
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("INSERT INTO nexus_branches VALUES('branch',1,?,'head')", (state,))
+            conn.execute("INSERT INTO nexus_branch_snapshots VALUES('head','branch',?,?)",
+                         (encoded, hashlib.sha256(encoded.encode()).hexdigest()))
+            if item_id is not None:
+                conn.execute("INSERT INTO nexus_branch_items VALUES('branch',?)", (item_id,))
+
+    def test_active_related_branch_blocks_operation(self):
+        self.add_branch("Active", item_id=9)
+        with self.assertRaisesRegex(ValueError, "active Nexus branch"):
+            self.reconcile()
+
+    def test_active_branch_with_cad_dependency_blocks_operation(self):
+        self.add_branch("Active", files={"old.prt": {"cad_document_id": 1, "filename": "old.prt.5"}})
+        with self.assertRaisesRegex(ValueError, "active Nexus branch"):
+            self.reconcile()
+
+    def test_active_legacy_branch_with_cad_filename_blocks_operation(self):
+        self.add_branch("Active", files={"old.prt": {"filename": "old.prt.5"}})
+        with self.assertRaisesRegex(ValueError, "active Nexus branch"):
+            self.reconcile()
+
+    def test_damaged_active_snapshot_is_not_silently_ignored(self):
+        self.add_branch("Active")
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE nexus_branch_snapshots SET manifest_sha256='invalid'")
+        with self.assertRaisesRegex(ValueError, "Cannot verify an active branch snapshot"):
+            self.reconcile()
+
+    def test_active_unrelated_branch_does_not_block(self):
+        self.add_branch("Active", item_id=99, files={"other.prt": {"cad_document_id": 99}})
+        self.reconcile()
+
+    def test_paused_related_branch_does_not_block(self):
+        self.add_branch("Paused", item_id=9, files={"old.prt": {"cad_document_id": 1}})
+        self.reconcile()
+
+    def test_unrelated_checkouts_do_not_block(self):
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("INSERT INTO cad_documents(id,project_id,checked_out_by) VALUES(99,1,5)")
+            conn.execute("INSERT INTO locks VALUES(99)")
+        self.reconcile()
+
+    def test_related_item_checkout_blocks(self):
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("INSERT INTO locks VALUES(9)")
+        with self.assertRaisesRegex(ValueError, "related Item checkouts"):
+            self.reconcile()
+
+    def test_related_cad_checkout_blocks(self):
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE cad_documents SET checked_out_by=5 WHERE id=2")
+        with self.assertRaisesRegex(ValueError, "related CAD checkouts"):
             self.reconcile()
 
     def test_unverified_latest_iteration_cannot_inherit_master_validation(self):
