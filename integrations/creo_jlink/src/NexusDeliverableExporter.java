@@ -6,6 +6,7 @@ import java.awt.FlowLayout;
 import java.awt.Frame;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
+import java.awt.GridLayout;
 import java.awt.Insets;
 import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
@@ -70,6 +71,8 @@ import com.ptc.pfc.pfcExport.PDFExportInstructions;
 import com.ptc.pfc.pfcExport.PDFOption;
 import com.ptc.pfc.pfcExport.PDFOptionType;
 import com.ptc.pfc.pfcExport.PDFOptions;
+import com.ptc.pfc.pfcExport.PDFColorDepth;
+import com.ptc.pfc.pfcExport.PDFFontStrokeMode;
 import com.ptc.pfc.pfcExport.PrintSheets;
 import com.ptc.pfc.pfcExport.pfcExport;
 import com.ptc.pfc.pfcModel.GeomExportFlags;
@@ -129,6 +132,142 @@ public final class NexusDeliverableExporter {
         new NexusDeliverableExporter(session).show();
     }
 
+    public static void openSettings(Session session) throws Exception {
+        final NexusDeliverableExporter exporter = new NexusDeliverableExporter(session);
+        exporter.loadPreferences();
+        final Set<String> names = new java.util.TreeSet<String>();
+        Models models = session.ListModels();
+        for (int index = 0; models != null && index < models.getarraysize(); index++) {
+            try { names.addAll(exporter.modelParameters(models.get(index)).keySet()); }
+            catch (jxthrowable ignored) { }
+        }
+        SwingUtilities.invokeAndWait(new Runnable() {
+            public void run() {
+                final JCheckBox preserve = new JCheckBox("Keep original CAD filenames", Boolean.parseBoolean(
+                    exporter.preferences.getProperty("preserveSourceNames", "true")));
+                final JTextField pdf = new JTextField(exporter.preferences.getProperty("pdfTemplate", DEFAULT_PDF_TEMPLATE), 32);
+                final JTextField step = new JTextField(exporter.preferences.getProperty("stepTemplate", DEFAULT_STEP_TEMPLATE), 32);
+                final JCheckBox uppercase = new JCheckBox("Uppercase custom filenames", Boolean.parseBoolean(
+                    exporter.preferences.getProperty("uppercaseNames", "false")));
+                JComboBox<String> revision = new JComboBox<String>();
+                revision.setEditable(true);
+                revision.addItem("");
+                for (String name : names) revision.addItem(name);
+                revision.setSelectedItem(exporter.preferences.getProperty("revisionParameter", ""));
+                JPanel panel = new JPanel(new GridLayout(0, 1, 4, 4));
+                panel.add(new JLabel("PDF: Monochrome; stroke all fonts; all sheets"));
+                panel.add(preserve);
+                panel.add(new JLabel("PDF naming rule:")); panel.add(pdf);
+                panel.add(new JLabel("STEP naming rule:")); panel.add(step);
+                panel.add(uppercase);
+                panel.add(new JLabel("Naming tokens: {MODEL.NAME}, {DRAWING.NAME}, or {NAME}"));
+                panel.add(new JLabel("File revision parameter (select or type; blank disables):")); panel.add(revision);
+                panel.add(new JLabel("PDF uses the drawing parameter; STEP uses the model parameter. Missing values are ignored."));
+                Runnable update = new Runnable() { public void run() {
+                    pdf.setEnabled(!preserve.isSelected()); step.setEnabled(!preserve.isSelected());
+                    uppercase.setEnabled(!preserve.isSelected());
+                }};
+                update.run();
+                final Runnable updateFields = update;
+                preserve.addActionListener(new ActionListener() { public void actionPerformed(ActionEvent event) { updateFields.run(); }});
+                JOptionPane pane = new JOptionPane(panel, JOptionPane.PLAIN_MESSAGE, JOptionPane.OK_CANCEL_OPTION);
+                JDialog dialog = pane.createDialog(null, "Nexus Export Settings");
+                dialog.setAlwaysOnTop(true); dialog.setVisible(true); dialog.dispose();
+                if (!(pane.getValue() instanceof Integer) || ((Integer) pane.getValue()).intValue() != JOptionPane.OK_OPTION) return;
+                exporter.preferences.setProperty("preserveSourceNames", String.valueOf(preserve.isSelected()));
+                exporter.preferences.setProperty("pdfTemplate", pdf.getText().trim());
+                exporter.preferences.setProperty("stepTemplate", step.getText().trim());
+                exporter.preferences.setProperty("uppercaseNames", String.valueOf(uppercase.isSelected()));
+                Object parameter = revision.getEditor().getItem();
+                exporter.preferences.setProperty("revisionParameter", parameter == null ? "" : parameter.toString().trim());
+                if (!exporter.storePreferences()) NexusDialogs.error("Could not save export settings.", "Nexus Export Settings");
+            }
+        });
+    }
+
+    /** Generate commit attachments using the same naming and native export engine. */
+    public static List<Map<String, Object>> exportForCheckin(Session session, Map<Integer, Model> selected) throws Exception {
+        return exportForCheckin(session, selected, selected.keySet());
+    }
+
+    public static List<Map<String, Object>> exportForCheckin(Session session, Map<Integer, Model> selected, Set<Integer> attachable) throws Exception {
+        if (attachable.isEmpty()) return new ArrayList<Map<String, Object>>();
+        NexusDeliverableExporter exporter = new NexusDeliverableExporter(session);
+        exporter.loadPreferences();
+        exporter.uppercaseCheck.setSelected(Boolean.parseBoolean(exporter.preferences.getProperty("uppercaseNames", "false")));
+        File folder = new File(System.getProperty("java.io.tmpdir"), "nexus-checkin-" + java.util.UUID.randomUUID());
+        if (!folder.mkdirs()) throw new IllegalStateException("Cannot create the check-in export folder.");
+        List<Map<String, Object>> outputs = new ArrayList<Map<String, Object>>();
+        Map<String, ExportTask> generated = new LinkedHashMap<String, ExportTask>();
+        Set<String> selectedNames = new LinkedHashSet<String>();
+        Set<String> coveredModels = new LinkedHashSet<String>();
+        for (Model model : selected.values()) selectedNames.add(exporter.logicalFileName(model).toLowerCase(Locale.ROOT));
+        for (Map.Entry<Integer, Model> entry : selected.entrySet()) {
+            if (!attachable.contains(entry.getKey())) continue;
+            Model model = entry.getValue();
+            if (!(model instanceof Model2D)) continue;
+            DrawingRow drawing = new DrawingRow(model, exporter.logicalFileName(model));
+            drawing.parameters = exporter.modelParameters(model);
+            Models references = ((Model2D) model).ListModels();
+            for (int index = 0; references != null && index < references.getarraysize(); index++) {
+                Model reference = references.get(index);
+                if (!exporter.isSolidModel(reference)) continue;
+                ModelInfo info = new ModelInfo(reference, exporter.logicalFileName(reference));
+                info.parameters = exporter.modelParameters(reference);
+                drawing.references.add(info);
+            }
+            if (drawing.references.isEmpty()) throw new IllegalStateException("No PRT/ASM reference was found for " + drawing.fileName);
+            drawing.namingModel = drawing.references.get(0);
+            File destination = new File(folder, "cad-" + entry.getKey());
+            if (!destination.mkdirs()) throw new IllegalStateException("Cannot create a drawing export folder.");
+            ExportTask pdf = exporter.createTask("PDF", model, drawing.fileName,
+                exporter.preferences.getProperty("pdfTemplate", DEFAULT_PDF_TEMPLATE), ".pdf", destination, drawing.namingModel, drawing);
+            exporter.commitOutput(entry.getKey(), pdf, generated, outputs);
+            for (ModelInfo reference : drawing.references) {
+                String canonical = NexusJLink.checkinOutputIdentity(reference.model);
+                if (!selectedNames.contains(reference.fileName.toLowerCase(Locale.ROOT))
+                    && !selectedNames.contains(canonical.toLowerCase(Locale.ROOT))) continue;
+                coveredModels.add(canonical.toLowerCase(Locale.ROOT));
+                coveredModels.add(reference.fileName.toLowerCase(Locale.ROOT));
+                ExportTask step = exporter.createTask("STEP", reference.model, reference.fileName,
+                    exporter.preferences.getProperty("stepTemplate", DEFAULT_STEP_TEMPLATE), ".step", destination, reference, drawing);
+                exporter.commitOutput(entry.getKey(), step, generated, outputs);
+            }
+        }
+        for (Map.Entry<Integer, Model> entry : selected.entrySet()) {
+            if (!attachable.contains(entry.getKey())) continue;
+            Model model = entry.getValue();
+            String name = exporter.logicalFileName(model);
+            if (!exporter.isSolidModel(model) || coveredModels.contains(name.toLowerCase(Locale.ROOT))) continue;
+            File destination = new File(folder, "cad-" + entry.getKey());
+            if (!destination.mkdirs()) throw new IllegalStateException("Cannot create a model export folder.");
+            ModelInfo info = new ModelInfo(model, name);
+            info.parameters = exporter.modelParameters(model);
+            ExportTask step = exporter.createTask("STEP", model, name,
+                exporter.preferences.getProperty("stepTemplate", DEFAULT_STEP_TEMPLATE), ".step", destination, info, null);
+            exporter.commitOutput(entry.getKey(), step, generated, outputs);
+        }
+        return outputs;
+    }
+
+    private void commitOutput(int cadId, ExportTask task, Map<String, ExportTask> generated,
+                              List<Map<String, Object>> outputs) throws Exception {
+        String key = task.kind + "|" + task.sourceName.toLowerCase(Locale.ROOT);
+        ExportTask existing = generated.get(key);
+        if (existing == null) {
+            if (task.file.exists()) throw new IllegalStateException("Duplicate generated output filename: " + task.file.getName());
+            export(task);
+            if (!task.file.isFile() || task.file.length() == 0) throw new IllegalStateException("Creo did not generate " + task.file.getName());
+            generated.put(key, task);
+        } else task = existing;
+        Map<String, Object> output = new LinkedHashMap<String, Object>();
+        output.put("cad_document_id", Integer.valueOf(cadId));
+        output.put("file_type", task.kind);
+        output.put("path", task.file.getCanonicalPath());
+        output.put("revision", task.revision);
+        outputs.add(output);
+    }
+
     private void show() throws Exception {
         SwingUtilities.invokeAndWait(new Runnable() {
             public void run() { createSetupDialog(); }
@@ -167,6 +306,9 @@ public final class NexusDeliverableExporter {
                 pdfCheck.setSelected(Boolean.parseBoolean(preferences.getProperty("includePdf", "true")));
                 stepCheck.setSelected(Boolean.parseBoolean(preferences.getProperty("includeStep", "true")));
                 uppercaseCheck.setSelected(Boolean.parseBoolean(preferences.getProperty("uppercaseNames", "false")));
+                boolean customNames = !Boolean.parseBoolean(preferences.getProperty("preserveSourceNames", "true"));
+                pdfTemplateField.setEnabled(customNames); stepTemplateField.setEnabled(customNames);
+                uppercaseCheck.setEnabled(customNames);
                 setEnabledRecursively(setupPanel, true);
                 tableModel.fireTableDataChanged();
                 if (drawings.isEmpty()) {
@@ -306,6 +448,24 @@ public final class NexusDeliverableExporter {
         });
         namingHelp.add(parameters);
         namingHelp.add(saveRules);
+        JButton settings = new JButton("Export settings...");
+        settings.addActionListener(new ActionListener() { public void actionPerformed(ActionEvent event) {
+            creoWork.offer(new Runnable() { public void run() {
+                try {
+                    openSettings(session);
+                    loadPreferences();
+                    SwingUtilities.invokeLater(new Runnable() { public void run() {
+                        pdfTemplateField.setText(preferences.getProperty("pdfTemplate", DEFAULT_PDF_TEMPLATE));
+                        stepTemplateField.setText(preferences.getProperty("stepTemplate", DEFAULT_STEP_TEMPLATE));
+                        uppercaseCheck.setSelected(Boolean.parseBoolean(preferences.getProperty("uppercaseNames", "false")));
+                        boolean custom = !Boolean.parseBoolean(preferences.getProperty("preserveSourceNames", "true"));
+                        pdfTemplateField.setEnabled(custom); stepTemplateField.setEnabled(custom); uppercaseCheck.setEnabled(custom);
+                        refreshPreview();
+                    }});
+                } catch (Exception error) { NexusDialogs.error(error.getMessage(), "Nexus Export Settings"); }
+            }});
+        }});
+        namingHelp.add(settings);
         controls.add(namingHelp, c);
         root.add(controls, BorderLayout.NORTH);
 
@@ -560,16 +720,34 @@ public final class NexusDeliverableExporter {
         task.source = source;
         task.sourceName = sourceName;
         task.extension = extension;
+        boolean preserve = Boolean.parseBoolean(preferences.getProperty("preserveSourceNames", "true"));
         TemplateResult rendered = renderTemplate(
             template,
             namingModel == null ? new LinkedHashMap<String, String>() : namingModel.parameters,
             drawing == null ? new LinkedHashMap<String, String>() : drawing.parameters,
             extension, namingModel == null ? sourceName : namingModel.fileName
         );
+        if (preserve) {
+            rendered.fileName = sourceName.replaceFirst("(?i)\\.(prt|asm|drw)(\\.\\d+)?$", "") + extension;
+            rendered.missing.clear();
+        }
         task.missing = rendered.missing;
-        task.file = new File(folder, uppercaseCheck.isSelected()
+        task.file = new File(folder, !preserve && uppercaseCheck.isSelected()
             ? rendered.fileName.toUpperCase(Locale.ROOT) : rendered.fileName);
+        Map<String, String> revisionValues = "PDF".equals(kind)
+            ? (drawing == null ? new LinkedHashMap<String, String>() : drawing.parameters)
+            : (namingModel == null ? new LinkedHashMap<String, String>() : namingModel.parameters);
+        task.revision = configuredRevision(preferences, revisionValues);
         return task;
+    }
+
+    static String configuredRevision(Properties settings, Map<String, String> values) {
+        String parameter = settings.getProperty("revisionParameter", "").trim();
+        if (parameter.length() == 0) return "";
+        for (Map.Entry<String, String> value : values.entrySet()) {
+            if (parameter.equalsIgnoreCase(value.getKey())) return value.getValue() == null ? "" : value.getValue().trim();
+        }
+        return "";
     }
 
     private void refreshPreview() {
@@ -721,6 +899,10 @@ public final class NexusDeliverableExporter {
                     pfcArgument.CreateIntArgValue(PrintSheets.getValue(PrintSheets.PRINT_ALL_SHEETS))));
                 options.append(pdfOption(PDFOptionType.PDFOPT_LAUNCH_VIEWER,
                     pfcArgument.CreateBoolArgValue(false)));
+                options.append(pdfOption(PDFOptionType.PDFOPT_COLOR_DEPTH,
+                    pfcArgument.CreateIntArgValue(PDFColorDepth.getValue(PDFColorDepth.PDF_CD_MONO))));
+                options.append(pdfOption(PDFOptionType.PDFOPT_FONT_STROKE,
+                    pfcArgument.CreateIntArgValue(PDFFontStrokeMode.getValue(PDFFontStrokeMode.PDF_STROKE_ALL_FONTS))));
                 instructions.SetOptions(options);
                 task.source.Export(task.file.getName(), instructions);
             } else {
@@ -1011,6 +1193,10 @@ public final class NexusDeliverableExporter {
         preferences.setProperty("includePdf", String.valueOf(pdfCheck.isSelected()));
         preferences.setProperty("includeStep", String.valueOf(stepCheck.isSelected()));
         preferences.setProperty("uppercaseNames", String.valueOf(uppercaseCheck.isSelected()));
+        return storePreferences();
+    }
+
+    private boolean storePreferences() {
         File file = preferenceFile();
         File directory = file.getParentFile();
         if (!directory.exists()) directory.mkdirs();
@@ -1112,6 +1298,7 @@ public final class NexusDeliverableExporter {
         List<String> missing = new ArrayList<String>();
         String blockReason = "";
         String drawingSource = "";
+        String revision = "";
     }
 
     private static final class TemplateResult {

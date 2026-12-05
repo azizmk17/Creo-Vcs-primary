@@ -446,6 +446,8 @@ class CommitService(BaseService):
                 continue
             rows.append({
                 "part_id": part_id,
+                "cad_document_id": item.get("cad_document_id"),
+                "preserve_filename": bool(item.get("preserve_filename", False)),
                 "file_type": file_type,
                 "file_role": item.get("file_role") or item.get("role") or (
                     "exported_pdf" if file_type == "PDF"
@@ -489,12 +491,20 @@ class CommitService(BaseService):
 
             part_dir = os.path.join(root_dir, f"part_{part_id}")
             ensure_dir_exists(part_dir)
-            safe_name = self._safe_attachment_name(item.get("filename") or source_path)
+            if item.get("preserve_filename"):
+                safe_name = str(item.get("filename") or os.path.basename(source_path))
+                if (safe_name in {"", ".", ".."} or safe_name != os.path.basename(safe_name)
+                        or any(ch in '<>:"/\\|?*' or ord(ch) < 32 for ch in safe_name)):
+                    raise ValueError("Invalid generated output filename.")
+            else:
+                safe_name = self._safe_attachment_name(item.get("filename") or source_path)
             dest_name = f"{uuid.uuid4().hex[:8]}_{safe_name}"
             dest_path = os.path.join(part_dir, dest_name)
             safe_copy2(source_path, dest_path)
             manifest_rows.append({
                 "commit_id": commit_id,
+                "cad_document_id": item.get("cad_document_id"),
+                "preserve_filename": bool(item.get("preserve_filename", False)),
                 "part_id": part_id,
                 "file_type": file_type,
                 "file_role": item.get("file_role") or "other",
@@ -511,6 +521,14 @@ class CommitService(BaseService):
         if manifest_rows:
             ensure_dir_exists(root_dir)
             manifest_path = os.path.join(root_dir, "manifest.json")
+            if safe_exists(manifest_path):
+                with safe_open(manifest_path, "r", encoding="utf-8") as handle:
+                    previous = json.load(handle)
+                if str(previous.get("commit_id") or "") != str(commit_id):
+                    raise ValueError("Engineering outputs belong to a different commit.")
+                key = lambda row: (int(row["part_id"]), row.get("cad_document_id"), row["file_type"], row["file_role"], str(row["filename"]).casefold())
+                replaced = {key(row) for row in manifest_rows}
+                manifest_rows = [row for row in previous.get("attachments", []) if key(row) not in replaced] + manifest_rows
             with safe_open(manifest_path, "w", encoding="utf-8") as handle:
                 json.dump({"commit_id": commit_id, "attachments": manifest_rows}, handle, indent=2)
         return manifest_rows
@@ -844,6 +862,11 @@ class CommitService(BaseService):
         inserted_any = False
         inserted_row_ids = []
         destination_backups = {}
+        output_manifest = os.path.join(commit_user_dir, "_engineering_attachments", "manifest.json")
+        previous_output_manifest = None
+        if safe_exists(output_manifest):
+            with safe_open(output_manifest, "rb") as handle:
+                previous_output_manifest = handle.read()
         try:
             ensure_dir_exists(commit_user_dir)
 
@@ -1083,6 +1106,12 @@ class CommitService(BaseService):
                     except OSError:
                         pass
         except Exception as e:
+            if requested_commit_id:
+                if previous_output_manifest is not None:
+                    with safe_open(output_manifest, "wb") as handle:
+                        handle.write(previous_output_manifest)
+                elif safe_exists(output_manifest):
+                    os.remove(output_manifest)
             if inserted_any and requested_commit_id:
                 try:
                     self.commit_repository.hard_delete_rows(inserted_row_ids)
@@ -1184,11 +1213,16 @@ class CommitService(BaseService):
             working, logical_id, list(items.values()), actor_user_id=int(self.session.user_id),
             always_new=True,
             is_validated_commit=lambda source: self.commit_repository.is_validated_master_commit(source, project_id),
-            on_published=lambda: self.commit_repository.mark_integrated_under_development(
-                logical_id, project_id, int(self.session.user_id), [int(row["id"]) for row in rows],
-                published_files=list(items.values()),
-            ),
+            on_published=lambda: self._finalize_master_publication(rows, list(items.values()), working),
         )
+        # Database check-ins are already durable. Local/remote workspace cleanup
+        # is queued separately and must not roll back published Master files.
+        from core.services.cad_workspace_service import CadWorkspaceService
+        try:
+            CadWorkspaceService().process_pending_approval_releases(
+                self.commit_repository.db_name, approval_key="master-" + logical_id)
+        except Exception:
+            pass  # The durable release queue is retried by workspace maintenance.
         result = {
             "commit_id": logical_id, "master_path": master_path,
             "affected_part_ids": sorted({int(row["part_id"]) for row in rows if row.get("part_id") is not None}),
@@ -1201,6 +1235,40 @@ class CommitService(BaseService):
                      "cad_document_ids": result["affected_cad_document_ids"]}, project_id=project_id,
         )
         return result
+
+    def _finalize_master_publication(self, rows, published_files, working):
+        """Publish the whole Pending group and close its CAD/Item locks atomically."""
+        from core.services.merge_service import MergeService
+
+        merge = MergeService(working, os.path.join(working, "commits"), working)
+        merge.commit_repository = self.commit_repository
+        merge.session = self.session
+        by_name = {str(item["filename"]).casefold(): item for item in published_files}
+        entries = []
+        for row in rows:
+            item = by_name[str(row["filename"]).casefold()]
+            filename = str(item["published_filename"])
+            cad_id = row.get("cad_document_id")
+            if cad_id is not None:
+                document = merge.bom_service.pdm_service.repo.get_cad_document(int(cad_id)) or {}
+                if (int(document.get("project_id") or 0) != int(self.session.project_id)
+                        or document.get("checked_out_by") is None
+                        or int(document["checked_out_by"]) != int(row.get("designer") or 0)):
+                    raise ValueError("The submitted CAD must be checked out by its designer in the active project before pushing to Master.")
+            entries.append({
+                "item_id": row.get("part_id"), "cad_document_id": cad_id,
+                "designer": row.get("designer"),
+                "commit_id": int(row["id"]), "source_commit_id": str(row["commit_id"]),
+                "project_id": int(row["project_id"]), "part_type": row.get("type"),
+                "new_filename": filename, "new_version": filename.rsplit(".", 1)[-1],
+                "pr_path": os.path.join(working, filename), "source_file_name": filename,
+                "creo_file_version": int(filename.rsplit(".", 1)[-1]),
+            })
+        merge.finalize_merge(
+            entries, int(self.session.user_id), "master-" + str(rows[0]["commit_id"]),
+            "Pushed to Master; Under development", under_development=True,
+            published_files=published_files, defer_workspace_cleanup=True,
+        )
 
     @require_permission("commit")
     @timed("commit.push_branch")

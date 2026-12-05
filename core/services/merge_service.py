@@ -5,6 +5,7 @@ import shutil
 import socket
 from datetime import datetime
 import uuid
+from contextlib import closing
 from core.services.permission_decorators import require_permission
 from core.performance_recorder import timed
 from core.repositories.commit_repository import CommitRepository
@@ -90,16 +91,54 @@ class MergeService(BaseService):
         """Return all active EBOM Items affected by a CAD Document approval."""
         if cad_document_id is None:
             return []
-        try:
-            return [
-                int(value)
-                for value in self.bom_service.pdm_service.checkout_target_item_ids(
-                    int(cad_document_id)
+        pdm = self.bom_service.pdm_service
+        return sorted({int(value) for value in [
+            *pdm.checkout_target_item_ids(int(cad_document_id)),
+            *pdm.cad_checkout_item_ids(int(cad_document_id)),
+        ] if value is not None})
+
+    def _finalize_cad_item_checkouts(self, sources, owners, message, connection, *, approval_id=None, submitted_cad_ids=None):
+        """Finish explicit Item working copies in the CAD approval transaction."""
+        for item_id, source_commit_id in sources.items():
+            expected_owners = owners.get(int(item_id), set())
+            active = self.bom_service.checked_out_cad_for_item(int(item_id), connection=connection)
+            # Model checkout historically reserved every related drawing. Release
+            # only unsubmitted drawings of models in this publication, retaining
+            # all local bytes and creating no drawing iteration.
+            for drawing in active:
+                if (str(drawing.get("category") or "").upper() != "DRAWING"
+                        or drawing.get("drawing_owner_cad_document_id") not in (submitted_cad_ids or set())
+                        or drawing.get("checked_out_by") is None
+                        or expected_owners != {int(drawing["checked_out_by"])}):
+                    continue
+                table = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='commits'").fetchone()
+                pending = table and connection.execute(
+                    "SELECT 1 FROM commits WHERE cad_document_id=? AND lower(status) IN ('pending','validated') LIMIT 1",
+                    (int(drawing["id"]),)).fetchone()
+                if pending:
+                    continue
+                self.bom_service.pdm_service.repo.undo_checkout_cad_document(
+                    int(drawing["id"]), int(drawing["checked_out_by"]),
+                    "Released unsubmitted related drawing reservation after Master publication; local files retained.",
+                    connection=connection,
                 )
-                if value is not None
-            ]
-        except Exception:
-            return []
+            active = self.bom_service.checked_out_cad_for_item(int(item_id), connection=connection)
+            if active:
+                item = self.bom_repo.get_by_id(int(item_id))
+                name = str(getattr(item, "name", "") or "Unnamed Item")
+                cad_names = ", ".join(str(row.get("file_name") or row.get("name") or "CAD") for row in active)
+                raise ValueError(f"Cannot finish approval for '{name}': {cad_names} is still checked out. "
+                                 "Check in or undo those CAD checkouts first. Skipped CAD will not be committed automatically.")
+            lock = self.lock_repo.get_by_part(int(item_id), conn=connection)
+            if not lock:
+                continue
+            if expected_owners and expected_owners != {int(lock.user_id)}:
+                raise ValueError("The related Item checkout owner changed. Review the submission before approving it.")
+            self.bom_service.checkin_by_part_id(
+                int(item_id), int(lock.user_id), note=message,
+                source_commit_id=source_commit_id, exact_item=True, connection=connection,
+                signature_key_prefix=(f"{approval_id}:item" if approval_id else None),
+            )
 
     def _legacy_engineering_filename(
         self,
@@ -193,15 +232,24 @@ class MergeService(BaseService):
                 else "validation_doc"
             )
             if file_role in {"exported_pdf", "exported_step"}:
-                vault_source_path = self._copy_with_legacy_engineering_name(
-                    commit_dir=commit_dir,
-                    source_path=source_path,
-                    part_id=part_id,
-                    file_role=file_role,
-                    file_type=file_type,
-                    drawing_revision=item.get("revision") or "",
-                    project_version_label=project_version_label,
-                )
+                if item.get("preserve_filename"):
+                    name = os.path.basename(str(item.get("filename") or ""))
+                    if name in {"", ".", ".."} or any(ch in '<>:"/\\|?*' or ord(ch) < 32 for ch in name):
+                        raise ValueError("Invalid generated output filename.")
+                    directory = os.path.join(attachment_dir, "_export_names", uuid.uuid4().hex)
+                    ensure_dir_exists(directory)
+                    vault_source_path = os.path.join(directory, name)
+                    safe_copy2(source_path, vault_source_path)
+                else:
+                    vault_source_path = self._copy_with_legacy_engineering_name(
+                        commit_dir=commit_dir,
+                        source_path=source_path,
+                        part_id=part_id,
+                        file_role=file_role,
+                        file_type=file_type,
+                        drawing_revision=item.get("revision") or "",
+                        project_version_label=project_version_label,
+                    )
                 file_id, version_id = self.part_file_service.upsert_part_file_version(
                     part_id=part_id,
                     file_type=file_type,
@@ -845,16 +893,24 @@ class MergeService(BaseService):
             )
             if len(merged_entries) != len(commit_data):
                 raise ValueError("The approval plan did not resolve every submission file.")
-            self.finalize_merge(
-                merged_entries, int(journal["approver_id"]), self.merge_id,
-                str(journal.get("message") or ""), approval_id=journal["approval_id"],
+            self._publish_approved_master(
+                commit_data, snapshot_records, plan,
+                on_published=lambda: self.finalize_merge(
+                    merged_entries, int(journal["approver_id"]), self.merge_id,
+                    str(journal.get("message") or ""), approval_id=journal["approval_id"],
+                    defer_workspace_cleanup=True,
+                ),
             )
             attachment_part_ids = []
             if process_attachments:
                 attachment_part_ids = self._process_commit_attachments(
                     self._commit_group_dir(commit_data[0]), logical_id, project_id
                 )
-            self._publish_approved_master(commit_data, snapshot_records, plan)
+            from core.services.cad_workspace_service import CadWorkspaceService
+            effects = CadWorkspaceService().process_pending_approval_releases(
+                db_name, approval_key=journal["approval_id"])
+            if effects["failed_ids"]:
+                raise RuntimeError("Master was published and checked in; workspace cleanup is queued for retry.")
             journal_service.advance(journal["approval_id"], "COMPLETED")
             return self._merge_refresh_payload(
                 merged_entries, extra_part_ids=attachment_part_ids
@@ -863,7 +919,7 @@ class MergeService(BaseService):
             journal_service.record_error(journal["approval_id"], exc)
             raise
 
-    def _publish_approved_master(self, commits, snapshot_records, plan=None):
+    def _publish_approved_master(self, commits, snapshot_records, plan=None, *, on_published=None):
         from core.services.master_work_service import MasterWorkService
 
         items = {}
@@ -888,6 +944,7 @@ class MergeService(BaseService):
         MasterWorkService.publish(
             self.working_dir, str(commits[0].commit_id), list(items.values()),
             actor_user_id=int(self.session.user_id),
+            on_published=on_published,
         )
 
     @require_permission("merge")
@@ -1055,7 +1112,8 @@ class MergeService(BaseService):
         return merged_entries
 
     @require_permission("merge")
-    def finalize_merge(self, merged_entries, merge_user_id, merge_id, message, *, approval_id=None):
+    def finalize_merge(self, merged_entries, merge_user_id, merge_id, message, *, approval_id=None,
+                       under_development=False, published_files=None, defer_workspace_cleanup=False):
         """Finalize the merge by updating database entries."""
         if not merged_entries:
             raise ValueError("No approved submission entries were provided for publication.")
@@ -1129,6 +1187,10 @@ class MergeService(BaseService):
         )
         approval_key = str(approval_id or merge_id)
         cad_checkouts = {}
+        expected_designers = {int(item["cad_document_id"]): int(item["designer"])
+                              for item in merged_entries
+                              if under_development and item.get("cad_document_id") is not None}
+        item_checkout_owners = {}
         for cad_document_id, payload in cad_checkin_sources.items():
             document = self.bom_service.pdm_service.repo.get_cad_document(
                 int(cad_document_id)
@@ -1145,9 +1207,11 @@ class MergeService(BaseService):
                         else []
                     ),
                 }
+                for item_id in associated_items_by_cad.get(int(cad_document_id), set()):
+                    item_checkout_owners.setdefault(int(item_id), set()).add(int(document["checked_out_by"]))
         # These database pointers and approval records become visible together.
         # File bytes were already staged and hash-verified before opening this transaction.
-        with self.merge_repository.get_conn() as conn:
+        with closing(self.merge_repository.get_conn()) as conn, conn:
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("BEGIN IMMEDIATE")
             for (project_id, commit_id), cad_ids in cad_ids_by_commit.items():
@@ -1156,6 +1220,11 @@ class MergeService(BaseService):
                 )
             for cad_document_id, checkout in cad_checkouts.items():
                 payload = cad_checkin_sources[cad_document_id]
+                if under_development:
+                    owner = conn.execute("SELECT checked_out_by FROM cad_documents WHERE id=?",
+                                         (cad_document_id,)).fetchone()
+                    if not owner or owner[0] is None or int(owner[0]) != expected_designers[cad_document_id]:
+                        raise ValueError("The submitted CAD checkout owner changed during Master publication. Refresh and retry.")
                 self.bom_service.pdm_service.repo.checkin_cad_document(
                     cad_document_id,
                     checkout["user_id"],
@@ -1218,7 +1287,16 @@ class MergeService(BaseService):
                             ),
                         )
 
-            for item in merged_entries:
+            if under_development:
+                logical_ids = {str(item.get("source_commit_id") or "") for item in merged_entries}
+                if len(logical_ids) != 1 or not next(iter(logical_ids)):
+                    raise ValueError("A Master push must contain one complete submission.")
+                self.commit_repository.mark_integrated_under_development(
+                    next(iter(logical_ids)), active_project_id, merge_user_id,
+                    [int(item["commit_id"]) for item in merged_entries],
+                    published_files=published_files, connection=conn,
+                )
+            for item in ([] if under_development else merged_entries):
                 print(
                     f"Finalizing merge for part ID {item.get('item_id')} "
                     f"with commit ID {item['commit_id']} and {item['new_filename']}"
@@ -1266,25 +1344,10 @@ class MergeService(BaseService):
                 if int(override_signature or -1) <= 0:
                     raise RuntimeError("Could not record the administrator approval audit entry.")
 
-            for part_id, source_commit_id in pdm_item_checkin_sources.items():
-                if self.bom_service.checked_out_cad_for_item(
-                    int(part_id), connection=conn
-                ):
-                    continue
-                lock = self.lock_repo.get_by_part(int(part_id), conn=conn)
-                if not lock:
-                    continue
-                self.bom_service.checkin_by_part_id(
-                    int(part_id),
-                    int(lock.user_id),
-                    note=message,
-                    source_commit_id=source_commit_id,
-                    exact_item=True,
-                    connection=conn,
-                    signature_key_prefix=(
-                        f"{approval_id}:item" if approval_id else None
-                    ),
-                )
+            self._finalize_cad_item_checkouts(
+                pdm_item_checkin_sources, item_checkout_owners, message, conn, approval_id=approval_id,
+                submitted_cad_ids=set(cad_checkin_sources),
+            )
             for part_id, source_commit_id in checkin_sources.items():
                 lock = self.lock_repo.get_by_part(int(part_id), conn=conn)
                 if not lock:
@@ -1307,7 +1370,7 @@ class MergeService(BaseService):
 
         from core.services.cad_workspace_service import CadWorkspaceService
 
-        effects = CadWorkspaceService().process_pending_approval_releases(
+        effects = {"failed_ids": []} if defer_workspace_cleanup else CadWorkspaceService().process_pending_approval_releases(
             self.bom_service.pdm_service.db_name,
             approval_key=approval_key,
         )

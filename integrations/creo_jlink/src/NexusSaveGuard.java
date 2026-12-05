@@ -22,6 +22,9 @@ public class NexusSaveGuard extends DefaultUICommandBracketListener {
 
     public void OnBeforeCommand() throws jxthrowable {
         if (NexusJLink.isLocalExportActive()) return;
+        // Programmatic Save may target a dependency while a drawing remains current.
+        // Only the synchronous, server-authorized save scope can take this path.
+        if ("save".equals(action) && NexusJLink.isDelegatedSaveActive()) return;
         Model model = session.GetCurrentModel();
         if (model == null) {
             model = session.GetActiveModel();
@@ -35,6 +38,8 @@ public class NexusSaveGuard extends DefaultUICommandBracketListener {
     }
 
     private void enforce(Model model) throws jxthrowable {
+        if ("save".equals(action) && NexusJLink.isDelegatedSave(model)) return;
+        if ("save".equals(action) && NexusJLink.masterModeAllowsLocalEdit(model)) return;
         String fileName = model.GetFileName();
         if (fileName == null || fileName.trim().length() == 0) {
             return;
@@ -72,18 +77,8 @@ public class NexusSaveGuard extends DefaultUICommandBracketListener {
                         }
                     }
                 } else if (!modelIsInsideWorkspace(model, MiniJson.text(status, "workspace_path"))) {
-                    File origin = modelOrigin(model);
-                    if ("save".equals(action)
-                        && MiniJson.bool(status, "can_modify")
-                        && origin != null) {
-                        conflictHandled = true;
-                        if (confirmSaveFromOtherLocation(origin, status)) return;
-                        block = true;
-                        reason = "Save from the alternate location was canceled.";
-                    } else {
-                        block = true;
-                        reason = "Open the checked-out copy from its assigned Nexus CAD workspace before editing.";
-                    }
+                    block = true;
+                    reason = "Enable Master Mode (Master/Admin) to save an external copy, or open the checked-out copy from its assigned Nexus workspace.";
                 } else if (MiniJson.bool(status, "local_edit_intent")) {
                     if ("save".equals(action)) {
                         // Local intent permits local Save only; server check-in remains blocked.
@@ -109,24 +104,6 @@ public class NexusSaveGuard extends DefaultUICommandBracketListener {
             }
             XCancelProEAction.Throw();
         }
-    }
-
-    private boolean confirmSaveFromOtherLocation(
-        File origin, Map<String, Object> status
-    ) {
-        String assignedWorkspace = MiniJson.text(status, "workspace_path");
-        return NexusDialogs.confirm(
-            "This model is loaded from a different location:\n\n"
-                + origin.getAbsolutePath()
-                + "\n\nIts assigned Nexus workspace is:\n\n"
-                + assignedWorkspace
-                + "\n\nSaving will modify only the currently loaded copy. "
-                + "The assigned workspace copy will not be updated, and Nexus check-in "
-                + "still requires the file from that workspace.\n\n"
-                + "Continue saving this copy from its current location?",
-            "Save Model From Another Location",
-            javax.swing.JOptionPane.WARNING_MESSAGE
-        );
     }
 
     private boolean modelIsInsideWorkspace(Model model, String workspacePath) {

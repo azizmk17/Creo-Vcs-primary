@@ -3179,8 +3179,15 @@ class CommitPage(QWidget):
                     f"Commit '{group.get('title')}' validated.")
 
         def handle_push():
-            if self.push_to_master(group):
-                dialog.accept()
+            actions = [withdraw_btn, reject_btn, validate_btn, push_btn, push_branch_btn]
+            enabled = [button.isEnabled() for button in actions]
+            def restore_actions():
+                for button, was_enabled in zip(actions, enabled):
+                    button.setEnabled(was_enabled)
+            for button in actions:
+                button.setEnabled(False)
+            if not self.push_to_master(group, on_success=dialog.accept, on_error=restore_actions):
+                restore_actions()
 
         def handle_push_to_branch():
             branch_id = branch_target_combo.currentData()
@@ -3355,6 +3362,9 @@ class CommitPage(QWidget):
         close_btn.setObjectName("neutral")
         close_btn.setCursor(Qt.PointingHandCursor)
         close_btn.clicked.connect(dialog.reject)
+        for action_button in (withdraw_btn, reject_btn, validate_btn, push_btn, push_branch_btn):
+            action_button.setAutoDefault(False)
+        close_btn.setDefault(True)
 
         btn_layout.addStretch()
         btn_layout.addWidget(close_btn)
@@ -4193,7 +4203,7 @@ class CommitPage(QWidget):
                 f"Failed to validate commit:\n\n{str(e)}")
             return False
 
-    def push_to_master(self, group):
+    def push_to_master(self, group, on_success=None, on_error=None):
         if getattr(self, "_processing_action", False):
             return
         if (group.get("project_id") and self.session.project_id and
@@ -4285,13 +4295,16 @@ class CommitPage(QWidget):
                     ),
                     lambda: self._set_pending_commit_groups(result.get("pending") or []),
                     lambda: self.load_commit_history(reset=True),
-                ],
+                ] + ([on_success] if on_success else []),
                 "popup": (lambda: QMessageBox.information(self, "Pushed to Master",
-                    "The commit is integrated into master and has left the pending queue. The BOM remains Under development; it is not validated."))
-                    if under_development else None,
+                    "The commit is integrated into master and its committed CAD files and Items are checked in. The BOM remains Under development; it is not validated."))
+                    if under_development else (lambda: QMessageBox.information(
+                        self, "Pushed to Master", "The approved commit was published to Master. Its committed CAD files and Items are checked in.")),
             }
 
         def on_push_error(exc):
+            if on_error:
+                on_error()
             QMessageBox.warning(self, "Merge Blocked", str(exc))
 
         self._run_processing_task("Pushing commit to master...", do_push, after_push, on_push_error)

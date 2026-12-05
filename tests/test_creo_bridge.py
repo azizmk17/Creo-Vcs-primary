@@ -5,7 +5,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from core.integrations.creo_bridge import (
     BridgeApiError,
@@ -25,6 +25,12 @@ class _Controller:
 
 
 class _CadRepo:
+    def list_checkout_target_item_ids(self, _cad_id):
+        return []
+
+    def list_cad_checkout_item_ids(self, _cad_id):
+        return []
+
     def __init__(self):
         self.resolve_calls = 0
         self.cache_version = 1
@@ -271,6 +277,36 @@ class CreoBridgeTransportTests(unittest.TestCase):
 
 
 class CreoBridgeControllerTests(unittest.TestCase):
+    def test_workspace_checkin_passes_generated_outputs_to_normal_commit_attachments(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "machine.asm.2"
+            source.write_bytes(b"#UGC:2 ASSEMBLY test")
+            output = Path(folder) / "machine.step"
+            output.write_bytes(b"ISO-10303-21;")
+            service = Mock()
+            service._item_ids_for_cad_commit.return_value = [11]
+            service.user_service.get_user_by_id.return_value = SimpleNamespace(username="designer")
+            service.commit_file.return_value = {"commit_id": "output-commit"}
+            self.controller._commit_service_factory = lambda: service
+            self.controller.project_service.get_project_by_id = lambda _: {"id": 9, "working_directory": folder}
+            self.repo.documents[1]["category"] = "ASSEMBLY"
+            with patch.object(self.controller, "_workspace_source_path", return_value=source):
+                self.controller.checkin(1, {"workspace_id": "workspace-one", "note": "Changes",
+                    "generated_outputs": [{"cad_document_id": 1, "file_type": "STEP", "path": str(output)}]})
+            attachments = service.commit_file.call_args.kwargs["engineering_attachments"]
+            self.assertEqual(11, attachments[0]["part_id"])
+            self.assertEqual("exported_step", attachments[0]["file_role"])
+
+    def test_workspace_checkin_requires_related_item_checkout(self):
+        self.repo.list_checkout_target_item_ids = lambda _cad_id: [11]
+        self.controller._bom_service_factory = lambda: SimpleNamespace(
+            lock_repo=SimpleNamespace(get_by_part=lambda _item_id: None),
+            bom_repo=SimpleNamespace(get_by_id=lambda _item_id: SimpleNamespace(name="Machine")))
+        with patch.object(self.controller, "_workspace_source_path", return_value=Path("C:/workspace/machine.asm.1")):
+            with self.assertRaises(BridgeApiError) as caught:
+                self.controller.checkin(1, {"workspace_id": "workspace-one", "note": "Changes"})
+        self.assertEqual("item_checkout_required", caught.exception.code)
+
     def setUp(self):
         self.repo = _CadRepo()
         self.workspace_service = _WorkspaceService()

@@ -34,6 +34,15 @@ Drawing modes if Nexus should be visible in all three. The legacy Nexus PDM menu
 remains available as a fallback during setup.
 
 - **Connect to Active Project** shows the Nexus user and selected product version.
+- **Toggle Master Mode** (Nexus PDM menu) explicitly enables or disables local
+  editing and Save for managed CAD opened outside Nexus workspaces. Only a
+  Master/Admin in the active project can enable it. It starts OFF, resets when
+  reconnecting or restarting J-Link, and turns OFF if the login, project, permission,
+  or bridge connection changes. CAD Status shows the mode and local editability.
+  Master Mode does not bypass protection of files inside a Nexus workspace or grant
+  server checkouts; submission still verifies CAD/Item ownership. Turning it OFF
+  restores external-copy protection immediately. Unmanaged local Creo work follows
+  its ordinary behavior.
 - **Select CAD Workspace** selects or creates a machine-local managed workspace.
 - **Retrieve** lists CAD Documents from the active Nexus product version, then copies
   the selected controlled CAD file, related drawings, and recursive managed assembly
@@ -82,7 +91,82 @@ remains available as a fallback during setup.
   Commit page's Pending section. CAD and associated Item checkouts remain active
   until the Pending commit is approved and merged; merge creates the managed CAD
   iteration and closes the coordinated checkouts.
+  Both ordinary and Master/Admin check-in automatically generate PDF/STEP outputs
+  for the selected native CAD before staging. They reuse Export Deliverables naming
+  preferences, parameter substitution, all-sheet PDF settings, and the STEP engine.
+  Drawings export PDFs and their selected 3D references; family-table reference STEP
+  geometry comes from the actual instance. Selected models without a selected
+  drawing export STEP directly. Repeated referenced models export once. Generated
+  files use isolated temporary folders and never overwrite user exports.
+  The bridge maps outputs to the same affected Items as the Commit page's
+  **Associate Outputs**, preserving drawing-specific Item associations. Native CAD
+  without Item associations can still be checked in; Creo explains that associating
+  an Item is required to attach its outputs. Export failure stops submission before
+  native staging. Generated outputs are copied into the normal engineering attachment
+  manifest and follow existing review/approval/vault behavior. Appending CAD files
+  to a Pending group retains its earlier PDF/STEP attachments.
 - **Undo Check Out** releases the coordinated checkout and keeps local files read-only.
+- **Master/Admin submission from Creo**: Check In offers **Submit session files as a
+  designer (Master/Admin)** to users with the active project's Master/Admin (`merge`)
+  permission. Select a designer assigned to the active project with commit permission, then use the normal
+  check-in checklist to select models and drawings from the entire Creo session.
+  Session models may originate outside the selected workspace. Rows show revision,
+  modification state, source path, and blocking ownership/lifecycle conditions.
+  Selecting a drawing automatically includes its bound PRT/ASM; assemblies include
+  recursive managed and live session dependencies. Family-table instances resolve
+  to their actual generic parent model, including nested families, before checklist
+  identity, source selection, dependency detection, saving, and submission. For
+  example, a drawing referencing `new_asm_10a<new_asm>.asm` submits `new_asm.asm`
+  once, rather than looking for a separate instance file. Dependency sources come from
+  loaded session origins, with saved sibling files used when a required model is
+  not loaded. Required files are shown in a review before acquiring any checkout.
+  Missing or blocked required files stop the submission. Nexus matches each logical filename to an existing
+  CAD Document in the active project, acquires missing CAD and coordinated Item
+  checkouts under the selected designer, and stages one Pending commit using the
+  desktop commit service. The authenticated Master/Admin remains the audit actor;
+  the Nexus login is never changed. Existing checkouts must already belong to the
+  selected designer; this operation never transfers another designer's locks.
+  Released/obsolete documents, unknown identities, duplicate copies, and invalid Creo
+  headers are rejected. Models must already have a saved versioned source such as
+  `part.prt.3`. After checkouts succeed, modified session models are saved to their
+  source directory before staging; numeric Creo suffixes are refreshed. The prior
+  working directory is restored. Save authorization is scoped to the particular
+  model being submitted, and the dependency set is checked again against the review.
+  If checkout or staging fails, successful checkouts remain available for correction
+  and retry. Approval and merge are still required. The ordinary workspace check-in
+  workflow retains its workspace, ownership, and baseline checks.
+  **Skip always wins over dependency inclusion.** Unselected session rows are
+  explicitly excluded from staging by this submission, even
+  when referenced by an assembly. A drawing whose bound model is skipped is blocked;
+  select that model explicitly or skip the drawing too. Ordinary workspace check-in
+  also refuses to re-add skipped CAD through dependency conflict resolutions.
+  Before submission, Nexus verifies the selected designer owns every associated
+  Item checkout, including Item reservations recorded against an existing CAD
+  checkout. An Item owned by another designer blocks submission. Missing Item
+  checkouts are listed in **Check Out Items Now**; declining cancels the operation.
+  The prompt shows Item names and their CAD filenames instead of database numbers.
+  Accepting obtains explicit Item checkouts under the selected designer and verifies
+  ownership again before staging. Missing Item checkouts also block ordinary
+  workspace check-in with an instruction to check out the related Items first.
+  Approval checks in the affected Items and frees their locks in the same transaction
+  as CAD publication, including explicit Item checkouts recorded when CAD was reserved.
+  Session check-in reserves only selected drawings. Publication releases leftover
+  unsubmitted drawing reservations associated with a model in that publication,
+  provided the same designer owns them. These releases create no drawing iteration
+  and retain all local bytes. A drawing with its own Pending/Validated submission,
+  a different owner's checkout, or other outstanding CAD work remains protected;
+  approval stops and identifies it. Skipped CAD is never committed to release an
+  Item. Project assignment is checked
+  again on planning, checkout, and submission, so an unassigned user cannot be
+  supplied directly through the bridge API.
+  **Push to Master** also closes committed CAD and Item checkouts. Pending pushes
+  remain **Integrated / Under development**; they do not acquire validation or
+  replace validated PDF/STEP deliverables. Validated pushes publish their frozen
+  native files before completing CAD/Item approval check-ins. Publication callbacks
+  finalize submission status and checkouts together; a failed check-in restores
+  the Master publication and leaves the submission available for retry. Workspace
+  file cleanup uses the durable release queue. The review dialog remains open
+  during the push and closes after success, with Reject disabled during processing.
 - **Create CAD Revision** creates the next CAD revision after the working copy is
   checked in or undone.
 - **Release CAD Document** promotes a checked-in CAD Document through the Nexus

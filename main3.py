@@ -1567,7 +1567,10 @@ class BomGUI(QMainWindow):
             )
             external = [
                 event for event in events
-                if event.get("actor_user_id") is None
+                # J-Link runs outside the UI even when it uses this login.
+                # Its staging event must refresh the routing queue locally too.
+                if str(event.get("event_type") or "") == "commit.staged_from_creo"
+                or event.get("actor_user_id") is None
                 or self.session.user_id is None
                 or int(event.get("actor_user_id") or 0) != int(self.session.user_id)
             ]

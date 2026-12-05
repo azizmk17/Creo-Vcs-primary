@@ -232,6 +232,7 @@ class ApprovalJournalServiceTests(unittest.TestCase):
                 db_name=self.db_path,
                 repo=cad_repo,
                 checkout_target_item_ids=Mock(return_value=[9]),
+                cad_checkout_item_ids=Mock(return_value=[]),
             ),
             checkin_pdm_cad_document=Mock(),
             emit_project_event=Mock(),

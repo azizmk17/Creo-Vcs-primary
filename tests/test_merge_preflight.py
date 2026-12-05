@@ -8,6 +8,11 @@ from core.services.merge_service import MergeService
 
 
 class MergePreflightTests(unittest.TestCase):
+    def test_approval_includes_item_reservations_recorded_at_cad_checkout(self):
+        self.service.bom_service.pdm_service.checkout_target_item_ids = lambda _: [1]
+        self.service.bom_service.pdm_service.cad_checkout_item_ids = lambda _: [1, 2]
+        self.assertEqual([1, 2], self.service._associated_item_ids_for_cad(21))
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = self.temp.name

@@ -44,6 +44,11 @@ if errorlevel 1 (
     "%SOURCE%\NexusApiClient.java" ^
     "%SOURCE%\NexusSaveGuard.java" ^
     "%SOURCE%\NexusDeliverableExporter.java" ^
+    "%SOURCE%\NexusBalloonCharacteristic.java" ^
+    "%SOURCE%\NexusBalloonLayout.java" ^
+    "%SOURCE%\NexusDrawingExtractor.java" ^
+    "%SOURCE%\NexusBalloonReviewDialog.java" ^
+    "%SOURCE%\NexusBallooningService.java" ^
     "%SOURCE%\NexusEditGuard.java" ^
     "%SOURCE%\NexusModelMutationGuard.java" ^
     "%SOURCE%\NexusFeatureMutationGuard.java" ^

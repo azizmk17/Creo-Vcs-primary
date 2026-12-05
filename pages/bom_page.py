@@ -8,7 +8,7 @@ from PyQt5.QtWidgets import (
     QGraphicsDropShadowEffect, QToolTip, QStyledItemDelegate, QStyle, QStyleOptionViewItem,
     QApplication, QProgressDialog, QProgressBar, QShortcut,
 )
-from PyQt5.QtCore import Qt, QDateTime, pyqtSignal, QTimer, QObject, QThread, QSize, QRect, QRectF, QPointF, QEvent, QSettings
+from PyQt5.QtCore import Qt, QDateTime, pyqtSignal, QTimer, QObject, QThread, QSize, QRect, QRectF, QPointF, QEvent, QSettings, QItemSelectionModel
 from PyQt5.QtGui import QColor, QPen, QFont, QBrush, QCursor, QPalette, QFontMetrics, QPolygonF, QKeySequence
 from datetime import datetime, timedelta
 from pages.part_dialog import PartDialog
@@ -11141,6 +11141,11 @@ class BomPage(QWidget):
         """)
 
     def _sync_action_ribbon_menus(self) -> None:
+        if len(self._tree_checkout_targets()) > 1:
+            for name in ("checkout_part_btn", "checkin_part_btn", "undo_checkout_btn"):
+                button = getattr(self, name, None)
+                if button is not None:
+                    button.setEnabled(self.perm.can("manage_parts"))
         for menu_button, bindings in getattr(self, "_action_ribbon_menu_bindings", []):
             has_enabled_action = False
             for action, target_button in bindings:
@@ -11148,6 +11153,55 @@ class BomPage(QWidget):
                 action.setEnabled(enabled)
                 has_enabled_action = has_enabled_action or enabled
             menu_button.setEnabled(has_enabled_action)
+
+    def _tree_checkout_targets(self, tree=None):
+        """Snapshot identities before per-object refreshes rebuild the tree."""
+        if tree is None:
+            tree = self._current_pdm_tree()
+            rows = list(tree.selectedItems()) if tree is not None else []
+        else:
+            rows = list(getattr(tree, "_context_menu_selection", []) or tree.selectedItems())
+        targets, seen = [], set()
+        for row in rows:
+            if row is None or self._is_folder_tree_item(row) or self._is_lazy_placeholder(row):
+                continue
+            kind = row.data(0, PDM_OBJECT_KIND_ROLE) or PDM_OBJECT_ITEM
+            value = row.data(0, PDM_CAD_DOCUMENT_ID_ROLE if kind == PDM_OBJECT_CAD else Qt.UserRole)
+            if value is None:
+                continue
+            key = (kind, int(value))
+            if key in seen:
+                continue
+            seen.add(key)
+            payload = dict(row.data(0, PDM_CAD_PAYLOAD_ROLE) or {}) if kind == PDM_OBJECT_CAD else {}
+            targets.append((kind, int(value), payload))
+        return targets
+
+    def _run_tree_checkout_action(self, action, targets=None):
+        targets = list(self._tree_checkout_targets() if targets is None else targets)
+        if len(targets) < 2:
+            return False
+        # Finish selected CAD before Item cleanup can close associated CAD locks.
+        targets.sort(key=lambda target: (target[0] != PDM_OBJECT_CAD) if action != "checkout"
+                     else (target[0] == PDM_OBJECT_CAD))
+        errors = []
+        for kind, value, payload in targets:
+            try:
+                if kind == PDM_OBJECT_CAD:
+                    if action == "checkout":
+                        self._checkout_pdm_cad_document(value, payload)
+                    elif action == "checkin":
+                        self._checkin_pdm_cad_document(value, payload)
+                    else:
+                        self._undo_pdm_cad_checkout(value)
+                else:
+                    {"checkout": self.checkout_part, "checkin": self.checkin_part,
+                     "undo": self.undo_checkout}[action](value)
+            except Exception as exc:
+                errors.append(str(exc))
+        if errors:
+            QMessageBox.warning(self, "Selected Objects", "\n".join(errors))
+        return True
 
     def _pdm_mode_for_tree(self, tree: QTreeWidget | None) -> str | None:
         if tree is None:
@@ -12374,6 +12428,7 @@ class BomPage(QWidget):
 
     def _sync_visual_action_states(self) -> None:
         try:
+            self._sync_action_ribbon_menus()
             mode = str(getattr(self, "_bom_mode", "cad"))
             scoped = bool(self._pdm_scope_path_for_mode(mode))
             if hasattr(self, "clear_pdm_scope_btn"):
@@ -15081,7 +15136,7 @@ class BomPage(QWidget):
                 for cached_item in cached_selection:
                     if cached_item is not None:
                         cached_item.setSelected(True)
-                tree.setCurrentItem(item)
+                tree.setCurrentItem(item, 0, QItemSelectionModel.NoUpdate)
         else:
             tree._context_menu_selection = []
         menu = QMenu(self)
@@ -15100,13 +15155,14 @@ class BomPage(QWidget):
         if item not in tree.selectedItems():
             tree.clearSelection()
             item.setSelected(True)
-        tree.setCurrentItem(item)
+        tree.setCurrentItem(item, 0, QItemSelectionModel.NoUpdate)
         folder_id = item.data(0, BOM_TREE_FOLDER_ROLE)
         if folder_id is not None:
             self._show_folder_context_menu(tree, item, int(folder_id))
             tree._context_menu_selection = []
             return
         kind = item.data(0, PDM_OBJECT_KIND_ROLE) or PDM_OBJECT_ITEM
+        checkout_targets = self._tree_checkout_targets(tree)
         if kind == PDM_OBJECT_CAD:
             cad_id = int(item.data(0, PDM_CAD_DOCUMENT_ID_ROLE))
             item_id = item.data(0, PDM_ASSOCIATED_ITEM_ID_ROLE)
@@ -15202,20 +15258,24 @@ class BomPage(QWidget):
             checkout_action.setEnabled(can_manage and not checked_out)
             checkout_action.triggered.connect(
                 lambda _checked=False, value=cad_id, data=payload:
-                self._checkout_pdm_cad_document(value, data)
+                self._run_tree_checkout_action("checkout", checkout_targets) or self._checkout_pdm_cad_document(value, data)
             )
             can_finish_cad_checkout = checked_out_by_me or self.perm.can("merge")
             checkin_action = menu.addAction("Check In CAD...")
             checkin_action.setEnabled(can_manage and checked_out and can_finish_cad_checkout)
             checkin_action.triggered.connect(
                 lambda _checked=False, value=cad_id, data=payload:
-                self._checkin_pdm_cad_document(value, data)
+                self._run_tree_checkout_action("checkin", checkout_targets) or self._checkin_pdm_cad_document(value, data)
             )
             undo_action = menu.addAction("Undo CAD Checkout")
             undo_action.setEnabled(can_manage and checked_out and can_finish_cad_checkout)
             undo_action.triggered.connect(
-                lambda _checked=False, value=cad_id: self._undo_pdm_cad_checkout(value)
+                lambda _checked=False, value=cad_id: self._run_tree_checkout_action("undo", checkout_targets) or self._undo_pdm_cad_checkout(value)
             )
+            if len(checkout_targets) > 1:
+                for action in (checkout_action, checkin_action, undo_action):
+                    action.setText(action.text() + f" — Selected ({len(checkout_targets)})")
+                    action.setEnabled(can_manage)
             lifecycle_menu = menu.addMenu("CAD Lifecycle")
             revise_action = lifecycle_menu.addAction("Create New CAD Revision")
             revise_action.setEnabled(can_manage and not checked_out)
@@ -15519,17 +15579,21 @@ class BomPage(QWidget):
             (not locked or (checkout_origin == "CAD" and can_finish_checkout))
             and (not in_branch or details.get("active_branch_state") == "Active")
         )
-        checkout_action.triggered.connect(lambda: self.checkout_part(item_id))
+        checkout_action.triggered.connect(lambda: self._run_tree_checkout_action("checkout", checkout_targets) or self.checkout_part(item_id))
         checkin_action = menu.addAction("Check In Item...")
         checkin_action.setEnabled(has_checkout and can_finish_checkout)
         if active_cad:
             checkin_action.setToolTip("Check in Item data and undo all related CAD checkouts.")
-        checkin_action.triggered.connect(lambda: self.checkin_part(item_id))
+        checkin_action.triggered.connect(lambda: self._run_tree_checkout_action("checkin", checkout_targets) or self.checkin_part(item_id))
         undo_action = menu.addAction("Undo Item Checkout")
         undo_action.setEnabled(has_checkout and can_finish_checkout)
         if active_cad:
             undo_action.setToolTip("Undo this Item checkout and all related CAD checkouts.")
-        undo_action.triggered.connect(lambda: self.undo_checkout(item_id))
+        undo_action.triggered.connect(lambda: self._run_tree_checkout_action("undo", checkout_targets) or self.undo_checkout(item_id))
+        if len(checkout_targets) > 1:
+            for action in (checkout_action, checkin_action, undo_action):
+                action.setText(action.text() + f" — Selected ({len(checkout_targets)})")
+                action.setEnabled(can_manage)
         menu.addSeparator()
         cad_menu = menu.addMenu("Associated CAD Documents")
         associate_action = cad_menu.addAction("Associate Existing CAD...")
@@ -20824,6 +20888,8 @@ class BomPage(QWidget):
     def checkin_part(self, part_id=None):
         if isinstance(part_id, bool):
             part_id = None
+        if part_id is None and getattr(self, "_run_tree_checkout_action", lambda _action: False)("checkin"):
+            return
         if part_id is None and getattr(self, "current_cad_document_id", None) is not None:
             self._checkin_pdm_cad_document(
                 int(self.current_cad_document_id), getattr(self, "_current_cad_payload", {})
@@ -20932,6 +20998,8 @@ class BomPage(QWidget):
     def undo_checkout(self, part_id=None):
         if isinstance(part_id, bool):
             part_id = None
+        if part_id is None and getattr(self, "_run_tree_checkout_action", lambda _action: False)("undo"):
+            return
         if part_id is None and getattr(self, "current_cad_document_id", None) is not None:
             self._undo_pdm_cad_checkout(int(self.current_cad_document_id))
             return
@@ -21029,6 +21097,8 @@ class BomPage(QWidget):
     def checkout_part(self, part_id=None):
         if isinstance(part_id, bool):
             part_id = None
+        if part_id is None and getattr(self, "_run_tree_checkout_action", lambda _action: False)("checkout"):
+            return
         if part_id is None and getattr(self, "current_cad_document_id", None) is not None:
             self._checkout_pdm_cad_document(
                 int(self.current_cad_document_id), getattr(self, "_current_cad_payload", {})

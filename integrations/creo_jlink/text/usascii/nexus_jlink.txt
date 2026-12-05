@@ -10,6 +10,14 @@ NexusConnectHelp
 Show the active Nexus user, product version, and CAD workspace
 #
 #
+NexusMasterMode
+Toggle Master Mode
+#
+#
+NexusMasterModeHelp
+Master/Admin only: enable or disable editing and local Save outside Nexus workspaces
+#
+#
 NexusWorkspace
 Select CAD Workspace
 #
@@ -96,5 +104,29 @@ Export Deliverables
 #
 NexusDeliverablesHelp
 Create PDFs from loaded drawings and STEP files from their referenced models
+#
+#
+NexusExportSettings
+Export Settings
+#
+#
+NexusExportSettingsHelp
+Configure original filenames, PDF and STEP naming rules, and the Creo file revision parameter
+#
+#
+NexusBallooning
+Ballooning Analysis
+#
+#
+NexusBallooningHelp
+Read-only analysis of drawing dimensions for inspection ballooning
+#
+#
+NexusOpenDrawings
+Open Selected Drawings
+#
+#
+NexusOpenDrawingsHelp
+Select and open the latest iterations of Creo drawings
 #
 #

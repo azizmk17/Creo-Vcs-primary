@@ -2,6 +2,7 @@ from core.models.commit_model import Commit
 from datetime import datetime
 from config import DB_NAME
 import sqlite3
+from contextlib import nullcontext
 
 class CommitRepository:
     def __init__(self, db_name=DB_NAME):
@@ -900,10 +901,11 @@ class CommitRepository:
             return bool(rows) and all(str(row["status"] or "").casefold() in {"approved", "validated"}
                                       for row in rows)
 
-    def mark_integrated_under_development(self, commit_id, project_id, actor_user_id, expected_row_ids, published_files=None):
+    def mark_integrated_under_development(self, commit_id, project_id, actor_user_id, expected_row_ids, published_files=None, *, connection=None):
         """Remove a whole published group from review without granting validation."""
-        with self.get_conn() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with (self.get_conn() if connection is None else nullcontext(connection)) as conn:
+            if connection is None:
+                conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
                 "SELECT id,status FROM commits WHERE commit_id=? AND project_id=? ORDER BY id",
                 (str(commit_id), int(project_id)),

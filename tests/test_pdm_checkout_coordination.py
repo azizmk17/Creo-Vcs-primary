@@ -16,6 +16,11 @@ from core.repositories.signature_repository import SignatureRepository
 from core.services.bom_service import BomService
 from core.services.managed_file_service import ManagedFileService
 from core.services.pdm_service import PdmService
+from core.services.merge_service import MergeService
+from core.services.commit_service import CommitService
+from core.repositories.commit_repository import CommitRepository
+from core.services.master_work_service import MasterWorkService
+from unittest.mock import Mock
 
 
 class _NoAdministrativePermissions:
@@ -673,6 +678,191 @@ class PdmCheckoutCoordinationTests(unittest.TestCase):
         self.assertTrue(result["item_checkout_explicit"])
         self.assertEqual(result["item_checkout_explicit_ids"], [1])
         self.assertFalse(result["item_checkout_auto_created"])
+
+    def test_session_checkout_does_not_reserve_unselected_drawings(self):
+        drawing_id = self._related_drawing("skipped.drw")
+        self.service.checkout_pdm_cad_document(int(self.owner_cad["id"]),
+            explicit_item_checkout=True, checkout_related_drawings=False)
+        self.assertIsNone(self.repo.get_cad_document(drawing_id)["checked_out_by"])
+        self.assertIsNotNone(self.service.lock_repo.get_by_part(1))
+
+    def test_publication_releases_unsubmitted_related_drawing_without_committing_bytes(self):
+        cad_id = int(self.owner_cad["id"])
+        drawing_id = self._related_drawing("asm30.drw")
+        drawing_file = Path(self.test_directory.name) / "asm30.drw.2"
+        drawing_file.write_bytes(b"unsubmitted local drawing changes")
+        iteration = self.repo.get_cad_document(drawing_id)["iteration"]
+        self.service.checkout_pdm_cad_document(cad_id, explicit_item_checkout=True)
+        source = Path(self.test_directory.name) / "machine.asm.2"
+        source.write_bytes(b"approved model")
+        with self.repo.get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self.repo.checkin_cad_document(cad_id, 1, str(source), connection=conn)
+            self._approval_item_service()._finalize_cad_item_checkouts(
+                {1: "approved-1"}, {1: {1}}, "Approved", conn, submitted_cad_ids={cad_id})
+        self.assertIsNone(self.service.lock_repo.get_by_part(1))
+        drawing = self.repo.get_cad_document(drawing_id)
+        self.assertIsNone(drawing["checked_out_by"])
+        self.assertEqual(iteration, drawing["iteration"])
+        self.assertEqual(b"unsubmitted local drawing changes", drawing_file.read_bytes())
+
+    def test_publication_preserves_related_drawing_with_its_own_pending_submission(self):
+        cad_id = int(self.owner_cad["id"])
+        drawing_id = self._related_drawing("protected.drw")
+        self.service.checkout_pdm_cad_document(cad_id, explicit_item_checkout=True)
+        with self.repo.get_conn() as conn:
+            conn.execute("CREATE TABLE commits(cad_document_id INTEGER,status TEXT)")
+            conn.execute("INSERT INTO commits VALUES(?,'Pending')", (drawing_id,))
+        conn.close()
+        source = Path(self.test_directory.name) / "machine.asm.2"
+        source.write_bytes(b"approved model")
+        with self.assertRaisesRegex(ValueError, "protected.drw.*still checked out"):
+            with self.repo.get_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                self.repo.checkin_cad_document(cad_id, 1, str(source), connection=conn)
+                self._approval_item_service()._finalize_cad_item_checkouts(
+                    {1: "approved-1"}, {1: {1}}, "Approved", conn, submitted_cad_ids={cad_id})
+        self.assertEqual(1, self.repo.get_cad_document(drawing_id)["checked_out_by"])
+        self.assertIsNotNone(self.service.lock_repo.get_by_part(1))
+
+    def test_related_drawing_release_rolls_back_with_failed_publication(self):
+        cad_id = int(self.owner_cad["id"])
+        drawing_id = self._related_drawing("rollback.drw")
+        self.service.checkout_pdm_cad_document(cad_id, explicit_item_checkout=True)
+        source = Path(self.test_directory.name) / "machine.asm.2"
+        source.write_bytes(b"approved model")
+        with self.assertRaisesRegex(RuntimeError, "Publication failed"):
+            with self.repo.get_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                self.repo.checkin_cad_document(cad_id, 1, str(source), connection=conn)
+                self._approval_item_service()._finalize_cad_item_checkouts(
+                    {1: "approved-1"}, {1: {1}}, "Approved", conn, submitted_cad_ids={cad_id})
+                raise RuntimeError("Publication failed")
+        self.assertEqual(1, self.repo.get_cad_document(drawing_id)["checked_out_by"])
+        self.assertIsNotNone(self.service.lock_repo.get_by_part(1))
+
+    def _approval_item_service(self):
+        approval = object.__new__(MergeService)
+        approval.bom_service = self.service
+        approval.bom_repo = self.service.bom_repo
+        approval.lock_repo = self.service.lock_repo
+        return approval
+
+    def test_approval_checks_in_explicit_item_with_cad_in_same_transaction(self):
+        cad_id = int(self.owner_cad["id"])
+        self.service.checkout_pdm_cad_document(cad_id, explicit_item_checkout=True)
+        source = Path(self.test_directory.name) / "machine.asm.2"
+        source.write_bytes(b"approved geometry")
+        approval = self._approval_item_service()
+        with self.repo.get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self.repo.checkin_cad_document(cad_id, 1, str(source), source_commit_id="approved-1", connection=conn)
+            approval._finalize_cad_item_checkouts({1: "approved-1"}, {1: {1}}, "Approved", conn)
+        self.assertIsNone(self.service.lock_repo.get_by_part(1))
+        self.assertFalse(self.service.bom_repo.get_by_id(1).locked)
+        self.assertIsNone(self.repo.get_cad_document(cad_id)["checked_out_by"])
+        with self.repo.get_conn() as conn:
+            self.assertTrue(conn.execute("SELECT 1 FROM bom_iterations WHERE source_commit_id='approved-1'").fetchone())
+
+    def test_approval_does_not_silently_retain_item_when_skipped_cad_is_still_out(self):
+        cad_id = int(self.owner_cad["id"])
+        drawing_id = self._related_drawing("still_working.drw")
+        self.service.checkout_pdm_cad_document(cad_id, explicit_item_checkout=True)
+        source = Path(self.test_directory.name) / "machine.asm.2"
+        source.write_bytes(b"approved geometry")
+        approval = self._approval_item_service()
+        with self.assertRaisesRegex(ValueError, "still_working.drw.*still checked out"):
+            with self.repo.get_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                self.repo.checkin_cad_document(cad_id, 1, str(source), connection=conn)
+                approval._finalize_cad_item_checkouts({1: "approved-1"}, {1: {1}}, "Approved", conn)
+        self.assertIsNotNone(self.service.lock_repo.get_by_part(1))
+        self.assertEqual(1, self.repo.get_cad_document(cad_id)["checked_out_by"])
+        self.assertEqual(1, self.repo.get_cad_document(drawing_id)["checked_out_by"])
+
+    def test_approval_item_checkin_rolls_back_with_failed_transaction(self):
+        cad_id = int(self.owner_cad["id"])
+        self.service.checkout_pdm_cad_document(cad_id, explicit_item_checkout=True)
+        source = Path(self.test_directory.name) / "machine.asm.2"
+        source.write_bytes(b"approved geometry")
+        approval = self._approval_item_service()
+        with self.assertRaisesRegex(RuntimeError, "approval failed"):
+            with self.repo.get_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                self.repo.checkin_cad_document(cad_id, 1, str(source), connection=conn)
+                approval._finalize_cad_item_checkouts({1: "approved-1"}, {1: {1}}, "Approved", conn)
+                raise RuntimeError("approval failed")
+        self.assertIsNotNone(self.service.lock_repo.get_by_part(1))
+        self.assertTrue(self.service.bom_repo.get_by_id(1).locked)
+        self.assertEqual(1, self.repo.get_cad_document(cad_id)["checked_out_by"])
+
+    def _pending_master_push(self, *, fail_item_checkin=False, with_skipped_drawing=False):
+        cad_id = int(self.owner_cad["id"])
+        if with_skipped_drawing:
+            self._related_drawing("asm30.drw")
+        self.service.checkout_pdm_cad_document(cad_id, explicit_item_checkout=True)
+        with self.repo.get_conn() as conn:
+            conn.executescript("""
+                CREATE TABLE commits(id INTEGER PRIMARY KEY,project_id INTEGER,commit_id TEXT,status TEXT,cad_document_id INTEGER);
+                INSERT INTO commits VALUES(101,7,'draft','Pending',NULL);
+                CREATE TABLE cad_submission_lifecycle_events(project_id INTEGER,commit_id TEXT,
+                    actor_user_id INTEGER,from_status TEXT,to_status TEXT,reason TEXT);
+            """)
+        conn.close()
+        commit = object.__new__(CommitService)
+        commit.session = self.service.session
+        commit.commit_repository = object.__new__(CommitRepository)
+        commit.commit_repository.db_name = self.db_path
+        merge = self._approval_item_service()
+        merge.merge_repository = SimpleNamespace(get_conn=self.repo.get_conn)
+        merge.managed_file_service = SimpleNamespace(capture_current_iteration=Mock())
+        # Exercise finalization directly while the publication API's permission
+        # checks are covered by the Master/Admin push tests.
+        merge.finalize_merge = MergeService.finalize_merge.__wrapped__.__get__(merge)
+        source = Path(self.test_directory.name) / "snapshot" / "machine.asm.2"
+        source.parent.mkdir()
+        source.write_bytes(b"frozen pending geometry")
+        rows = [{"id": 101, "project_id": 7, "commit_id": "draft", "designer": 1,
+                 "filename": source.name, "part_id": 1, "cad_document_id": cad_id}]
+        files = [{"filename": source.name, "dest_path": str(source), "part_ids": [1],
+                  "cad_document_id": cad_id}]
+        if fail_item_checkin:
+            self.service.checkin_by_part_id = Mock(side_effect=RuntimeError("Item check-in failed"))
+        with patch("core.services.merge_service.MergeService", return_value=merge), \
+                patch("core.services.cad_structure_sync_service.CadStructureSyncService"), \
+                patch("core.services.merge_service.ProjectEventRepository"):
+            MasterWorkService.publish(self.test_directory.name, "draft", files, always_new=True,
+                on_published=lambda: commit._finalize_master_publication(rows, files, self.test_directory.name))
+        return cad_id
+
+    def test_pending_push_publishes_native_and_checks_in_cad_and_explicit_item(self):
+        cad_id = self._pending_master_push()
+        self.assertIsNone(self.repo.get_cad_document(cad_id)["checked_out_by"])
+        self.assertIsNone(self.service.lock_repo.get_by_part(1))
+        self.assertFalse(self.service.bom_repo.get_by_id(1).locked)
+        manifest = MasterWorkService.read_manifest(self.test_directory.name)
+        self.assertEqual("draft", manifest["files"]["machine.asm"]["source_commit_id"])
+        self.assertNotIn("machine.asm", manifest["validated_files"])
+        with self.repo.get_conn() as conn:
+            self.assertEqual("Integrated", conn.execute("SELECT status FROM commits WHERE id=101").fetchone()[0])
+
+    def test_pending_push_succeeds_with_unsubmitted_drawing_reservation(self):
+        self._pending_master_push(with_skipped_drawing=True)
+        drawing = self.repo.get_cad_document_by_file(7, "asm30.drw")
+        self.assertIsNone(drawing["checked_out_by"])
+        self.assertEqual(1, drawing["iteration"])
+        self.assertIsNone(self.service.lock_repo.get_by_part(1))
+        self.assertNotIn("asm30.drw", MasterWorkService.read_manifest(self.test_directory.name)["files"])
+
+    def test_failed_pending_push_keeps_checkouts_and_rolls_back_master_and_status(self):
+        with self.assertRaisesRegex(RuntimeError, "Item check-in failed"):
+            self._pending_master_push(fail_item_checkin=True)
+        self.assertEqual(1, self.repo.get_cad_document(int(self.owner_cad["id"]))["checked_out_by"])
+        self.assertIsNotNone(self.service.lock_repo.get_by_part(1))
+        self.assertFalse(MasterWorkService.manifest_path(self.test_directory.name).exists())
+        self.assertFalse((Path(self.test_directory.name) / "machine.asm.1").exists())
+        with self.repo.get_conn() as conn:
+            self.assertEqual("Pending", conn.execute("SELECT status FROM commits WHERE id=101").fetchone()[0])
 
     def test_unassociated_cad_checkout_does_not_lock_an_item(self):
         cad_id = self.repo.create_cad_document(

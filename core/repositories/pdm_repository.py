@@ -1403,10 +1403,10 @@ class PdmRepository:
         }
 
     def undo_checkout_cad_document(
-        self, cad_document_id: int, user_id: int, note: str = ""
+        self, cad_document_id: int, user_id: int, note: str = "", *, connection=None
     ) -> dict:
         """Release a CAD working copy without creating an iteration."""
-        with self.get_conn() as conn:
+        with (self.get_conn() if connection is None else nullcontext(connection)) as conn:
             row = conn.execute(
                 "SELECT * FROM cad_documents WHERE id=?", (int(cad_document_id),)
             ).fetchone()
@@ -1462,8 +1462,9 @@ class PdmRepository:
                 "DELETE FROM cad_document_checkout_items WHERE cad_document_id=?",
                 (int(cad_document_id),),
             )
+            updated = dict(conn.execute("SELECT * FROM cad_documents WHERE id=?", (int(cad_document_id),)).fetchone())
         return {
-            **self.get_cad_document(int(cad_document_id)),
+            **(self.get_cad_document(int(cad_document_id)) if connection is None else updated),
             "checkout_item_ids": checkout_item_ids,
         }
 

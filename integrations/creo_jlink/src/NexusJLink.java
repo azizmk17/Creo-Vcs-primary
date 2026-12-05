@@ -1,4 +1,11 @@
 import java.io.File;
+import java.math.BigInteger;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import javax.swing.JFileChooser;
+import javax.swing.filechooser.FileFilter;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
@@ -50,6 +57,22 @@ public class NexusJLink {
     private static Map<String, Object> selectedWorkspace;
     private static boolean connected;
     private static boolean localExportActive;
+    private static boolean masterModeEnabled;
+    private static int masterModeUserId;
+    private static int masterModeProjectId;
+    private static final ThreadLocal<Model> delegatedSavingModel = new ThreadLocal<Model>();
+
+    static boolean isDelegatedSave(Model model) {
+        Model saving = delegatedSavingModel.get();
+        if (model == null || saving == null) return false;
+        if (model == saving) return true;
+        String key = modelGuardKey(saving);
+        return key.length() > 0 && key.equals(modelGuardKey(model));
+    }
+
+    static boolean isDelegatedSaveActive() {
+        return delegatedSavingModel.get() != null;
+    }
 
     public static void start() {
         try {
@@ -83,8 +106,10 @@ public class NexusJLink {
             modelRegenerationDepth.clear();
         }
         authorizedEditModels.remove();
+        delegatedSavingModel.remove();
         selectedWorkspace = null;
         connected = false;
+        clearMasterMode();
         localExportActive = false;
         api = null;
         session = null;
@@ -277,6 +302,9 @@ public class NexusJLink {
         addCommand("NexusPDM.Connect", "NexusConnect", "NexusConnectHelp", new CommandAction() {
             public void run() throws Exception { connect(); }
         });
+        addCommand("NexusPDM.MasterMode", "NexusMasterMode", "NexusMasterModeHelp", new CommandAction() {
+            public void run() throws Exception { toggleMasterMode(); }
+        });
         addCommand("NexusPDM.Workspace", "NexusWorkspace", "NexusWorkspaceHelp", new CommandAction() {
             public void run() throws Exception { chooseWorkspace(); }
         });
@@ -314,16 +342,37 @@ public class NexusJLink {
                 finally { localExportActive = false; }
             }
         });
+        addCommand("NexusPDM.ExportSettings", "NexusExportSettings", "NexusExportSettingsHelp", new CommandAction() {
+            public void run() throws Exception { NexusDeliverableExporter.openSettings(session); }
+        });
+        addCommand("NexusPDM.Ballooning", "NexusBallooning", "NexusBallooningHelp", new CommandAction() {
+            public void run() throws Exception { NexusBallooningService.open(session); }
+        });
+        addCommand("NexusPDM.OpenDrawings", "NexusOpenDrawings", "NexusOpenDrawingsHelp", new CommandAction() {
+            public void run() throws Exception { openAllDrawings(); }
+        });
     }
 
     private static void addCommand(
         String commandName, String labelKey, String helpKey, CommandAction action
     ) throws jxthrowable {
         boolean connectionRequired = !"NexusPDM.Connect".equals(commandName)
-            && !"NexusPDM.Deliverables".equals(commandName);
+            && !"NexusPDM.ExportSettings".equals(commandName)
+            && !"NexusPDM.Deliverables".equals(commandName)
+            && !"NexusPDM.Ballooning".equals(commandName)
+            && !"NexusPDM.OpenDrawings".equals(commandName);
         UICommand command = session.UICreateCommand(commandName, new CommandListener(action, connectionRequired));
-        String iconName = commandName.substring("NexusPDM.".length());
-        command.SetIcon("nexus_" + iconName.toLowerCase() + ".png");
+        // Open Selected Drawings intentionally has no custom icon yet.
+        // SetIcon throws XToolkitNotFound when the requested image is absent
+        // from Creo's configured text/resource directories. Leaving the icon
+        // unset makes Creo display the command label instead.
+        if (!"NexusPDM.OpenDrawings".equals(commandName)
+            && !"NexusPDM.ExportSettings".equals(commandName)
+            && !"NexusPDM.MasterMode".equals(commandName)
+            && !"NexusPDM.Ballooning".equals(commandName)) {
+            String iconName = commandName.substring("NexusPDM.".length());
+            command.SetIcon("nexus_" + iconName.toLowerCase() + ".png");
+        }
         command.Designate("nexus_jlink.txt", labelKey, helpKey, helpKey);
         session.UIAddButton(
             command, "NexusPDM", null, labelKey, helpKey, "nexus_jlink.txt"
@@ -331,6 +380,7 @@ public class NexusJLink {
     }
 
     private static void connect() throws Exception {
+        setMasterMode(false);
         Map<String, Object> context = verifyContext();
         connected = true;
         installMutationGuards();
@@ -346,6 +396,66 @@ public class NexusJLink {
                 + "\nWorkspace: " + workspaceText,
             "Nexus PDM"
         );
+    }
+
+    private static void toggleMasterMode() throws Exception {
+        boolean enable = !masterModeEnabled;
+        setMasterMode(enable);
+        NexusDialogs.info(enable
+            ? "Master Mode is ON. You can edit and save local models opened outside Nexus workspaces.\n\nNexus check-in still requires the normal CAD and Item ownership checks."
+            : "Master Mode is OFF. Normal edit and save protection is active.", "Nexus Master Mode");
+    }
+
+    private static void clearMasterMode() {
+        masterModeEnabled = false;
+        masterModeUserId = 0;
+        masterModeProjectId = 0;
+        authorizedEditModels.remove();
+    }
+
+    private static void setMasterMode(boolean enabled) throws Exception {
+        clearMasterMode();
+        if (!enabled) return;
+        Map<String, Object> context = requireContext();
+        Map<String, Object> user = MiniJson.object(context.get("user"));
+        if (!MiniJson.bool(user, "can_delegate_checkin")) {
+            throw new IllegalStateException("Only Master/Admin in the active project can enable Master Mode.");
+        }
+        masterModeUserId = MiniJson.integer(user, "id");
+        masterModeProjectId = MiniJson.integer(MiniJson.object(context.get("project")), "id");
+        masterModeEnabled = masterModeUserId > 0 && masterModeProjectId > 0;
+    }
+
+    static boolean masterModeAllowsLocalEdit(Model model) {
+        if (!masterModeEnabled || !connected || api == null || model == null) return false;
+        try {
+            Map<String, Object> context = api.getContext();
+            Map<String, Object> user = MiniJson.object(context.get("user"));
+            if (!MiniJson.bool(context, "logged_in") || !MiniJson.bool(user, "can_delegate_checkin")
+                || MiniJson.integer(user, "id") != masterModeUserId
+                || MiniJson.integer(MiniJson.object(context.get("project")), "id") != masterModeProjectId) {
+                setMasterMode(false);
+                return false;
+            }
+            String originText = model.GetOrigin();
+            if (originText == null || !new File(originText).isAbsolute()) return false;
+            File origin = new File(originText).getCanonicalFile();
+            String workspacePath = MiniJson.text(selectedWorkspace, "path");
+            if (workspacePath.length() > 0) {
+                String root = new File(workspacePath).getCanonicalPath().toLowerCase(java.util.Locale.ROOT);
+                String path = origin.getPath().toLowerCase(java.util.Locale.ROOT);
+                if (path.equals(root) || path.startsWith(root + File.separator)) return false;
+            }
+            File directory = origin.isDirectory() ? origin : origin.getParentFile();
+            while (directory != null) {
+                if (new File(directory, ".creovcs-workspace.json").isFile()) return false;
+                directory = directory.getParentFile();
+            }
+            return true;
+        } catch (Exception error) {
+            clearMasterMode();
+            return false;
+        }
     }
 
     private static Map<String, Object> requireContext() throws Exception {
@@ -652,6 +762,7 @@ public class NexusJLink {
 
     private static void showStatus() throws Exception {
         Map<String, Object> status = resolveCurrentModel();
+        boolean masterLocalEdit = masterModeAllowsLocalEdit(currentOrActiveModel());
         String owner = MiniJson.text(status, "checked_out_by_username");
         String ownerLine = owner.length() == 0 ? "" : "\nOwner: " + owner;
         NexusDialogs.info(
@@ -662,7 +773,9 @@ public class NexusJLink {
                 + "\nState: " + MiniJson.text(status, "checkout_state")
                 + ownerLine
                 + "\nWorkspace: " + MiniJson.text(status, "checkout_workspace_name")
-                + "\nEditable here: " + (MiniJson.bool(status, "can_modify") ? "Yes" : "No"),
+                + "\nMaster Mode: " + (masterModeEnabled ? "ON" : "OFF")
+                + "\nEditable here: " + (masterLocalEdit ? "Yes (local Master Mode)"
+                    : MiniJson.bool(status, "can_modify") ? "Yes" : "No"),
             "Nexus CAD Status"
         );
     }
@@ -909,6 +1022,7 @@ public class NexusJLink {
     }
 
     private static boolean isAuthorizedEditCommand(Model model) {
+        if (isDelegatedSave(model)) return true;
         Set<String> authorized = authorizedEditModels.get();
         return authorized != null && authorized.contains(modelGuardKey(model));
     }
@@ -968,12 +1082,16 @@ public class NexusJLink {
     static boolean resolveModelConflict(Model model, boolean preserveLocalChanges)
         throws Exception {
         if (model == null || api == null) return true;
+        if (masterModeAllowsLocalEdit(model)) return true;
         if (isLocalDraftModel(model)) return true;
         Map<String, Object> status = resolveCadForModel(model);
-        if (!MiniJson.bool(status, "managed")
-            || MiniJson.bool(status, "can_modify")) {
-            return true;
+        if (!MiniJson.bool(status, "managed")) return true;
+        String assignedWorkspace = MiniJson.text(status, "workspace_path");
+        if (assignedWorkspace.length() == 0) assignedWorkspace = MiniJson.text(selectedWorkspace, "path");
+        if (!modelIsInsideWorkspace(model, assignedWorkspace)) {
+            throw new IllegalStateException("Enable Master Mode (Master/Admin) to modify this external copy, or open the CAD Document from its Nexus workspace.");
         }
+        if (MiniJson.bool(status, "can_modify")) return true;
         if (MiniJson.bool(status, "local_edit_intent")
             && selectedWorkspace != null
             && modelMatchesWorkspace(
@@ -1212,6 +1330,18 @@ public class NexusJLink {
     }
 
     private static void checkin() throws Exception {
+        Map<String, Object> context = api.getContext();
+        if (MiniJson.bool(MiniJson.object(context.get("user")), "can_delegate_checkin")) {
+            String normal = "Check in workspace files";
+            String delegated = "Submit session files as a designer (Master/Admin)";
+            Object mode = NexusDialogs.choose("Choose the check-in workflow:", "Nexus Check In",
+                new Object[] {normal, delegated}, normal);
+            if (mode == null) return;
+            if (delegated.equals(mode)) {
+                delegatedCheckin();
+                return;
+            }
+        }
         Map<String, Object> workspace = requireWorkspace();
         List<CheckinChoice> choices = checkinChoices(workspace);
         if (choices.isEmpty()) {
@@ -1252,15 +1382,22 @@ public class NexusJLink {
         }
         Map<Integer, CheckinChoice> selectedChoices =
             new LinkedHashMap<Integer, CheckinChoice>();
+        Set<Integer> skippedCadIds = new LinkedHashSet<Integer>(allChoices.keySet());
+        Set<String> skippedFileNames = new LinkedHashSet<String>();
+        for (CheckinChoice choice : choices) skippedFileNames.add(choice.fileName().toLowerCase(java.util.Locale.ROOT));
         List<CheckinChoice> selectedNewCandidates = new ArrayList<CheckinChoice>();
         for (int index = 0; index < selection.selectedIndexes.length; index++) {
             CheckinChoice choice = choices.get(selection.selectedIndexes[index]);
+            skippedFileNames.remove(choice.fileName().toLowerCase(java.util.Locale.ROOT));
             if (choice.isNewCadCandidate()) {
                 selectedNewCandidates.add(choice);
                 continue;
             }
             int cadId = MiniJson.integer(choice.status, "id");
-            if (cadId > 0) selectedChoices.put(Integer.valueOf(cadId), choice);
+            if (cadId > 0) {
+                selectedChoices.put(Integer.valueOf(cadId), choice);
+                skippedCadIds.remove(Integer.valueOf(cadId));
+            }
         }
         if (selectedChoices.isEmpty() && selectedNewCandidates.isEmpty()) {
             NexusDialogs.info("No CAD Documents were selected.", "Nexus Check In");
@@ -1287,6 +1424,9 @@ public class NexusJLink {
                 }
             }
             if (alreadySelected || isCadNameManaged(ownerName, workspace)) continue;
+            if (skippedFileNames.contains(ownerName.toLowerCase(java.util.Locale.ROOT))) {
+                throw new IllegalStateException("The new drawing's model was marked Skip. Select that model explicitly or skip the drawing too.");
+            }
             CheckinChoice ownerCandidate = null;
             for (CheckinChoice choice : choices) {
                 if (choice.isNewCadCandidate()
@@ -1385,6 +1525,7 @@ public class NexusJLink {
                 if ("CANCEL".equals(action) || action.length() == 0) return;
                 if ("SKIP_OBJECT".equals(action)) {
                     selectedChoices.remove(Integer.valueOf(cadId));
+                    skippedCadIds.add(Integer.valueOf(cadId));
                     resolvedConflictActions.clear();
                     selectionChanged = true;
                     if (choice != null && !skipped.contains(choice.fileName())) {
@@ -1401,6 +1542,9 @@ public class NexusJLink {
                         conflict.get("related_cad_document_ids")
                     )) {
                         int relatedId = jsonInteger(related);
+                        if (skippedCadIds.contains(Integer.valueOf(relatedId))) {
+                            throw new IllegalStateException("A required CAD Document was marked Skip. Select it explicitly or skip the dependent CAD Document too.");
+                        }
                         CheckinChoice relatedChoice = allChoices.get(
                             Integer.valueOf(relatedId)
                         );
@@ -1428,6 +1572,9 @@ public class NexusJLink {
                         );
                     }
                     int relatedId = jsonInteger(relatedIds.get(0));
+                    if (skippedCadIds.contains(Integer.valueOf(relatedId))) {
+                        throw new IllegalStateException("The drawing's model was marked Skip. Select the model explicitly or skip the drawing too.");
+                    }
                     CheckinChoice relatedChoice = allChoices.get(Integer.valueOf(relatedId));
                     if (relatedChoice == null || relatedChoice.localFile == null) {
                         throw new IllegalStateException(
@@ -1517,6 +1664,13 @@ public class NexusJLink {
             if (isDrawingChoice(choice)) stagingChoices.add(choice);
         }
         List<Integer> checkinBatch = new ArrayList<Integer>(selectedChoices.keySet());
+        Map<Integer, Model> outputModels = new LinkedHashMap<Integer, Model>();
+        for (CheckinChoice choice : stagingChoices) {
+            Model model = choice.loaded == null ? loadCheckinOutputModel(MiniJson.text(choice.localFile, "path")) : choice.loaded.model;
+            if (model.GetIsModified()) model.Save();
+            outputModels.put(Integer.valueOf(MiniJson.integer(choice.status, "id")), model);
+        }
+        List<Map<String, Object>> generatedOutputs = exportCheckinOutputs(outputModels);
         List<String> staged = new ArrayList<String>();
         List<Integer> stagedCadIds = new ArrayList<Integer>();
         Map<Integer, CheckinChoice> stagedChoices = new LinkedHashMap<Integer, CheckinChoice>();
@@ -1532,17 +1686,19 @@ public class NexusJLink {
             String duplicateAction = duplicateActions.containsKey(Integer.valueOf(cadId))
                 ? duplicateActions.get(Integer.valueOf(cadId))
                 : "error";
-            if (choice.loaded != null && choice.loaded.model.GetIsModified()) {
-                choice.loaded.model.Save();
+            List<Map<String, Object>> cadOutputs = new ArrayList<Map<String, Object>>();
+            for (Map<String, Object> output : generatedOutputs) {
+                if (MiniJson.integer(output, "cad_document_id") == cadId) cadOutputs.add(output);
             }
-            Map<String, Object> result = api.checkin(
+            Map<String, Object> result = api.checkinWithOutputs(
                 cadId,
                 MiniJson.text(choice.status, "checkout_workspace_id"),
                 "",
                 note,
                 targetCommitId,
                 duplicateAction,
-                checkinBatch
+                checkinBatch,
+                cadOutputs
             );
             Map<String, Object> pending = MiniJson.object(result.get("pending_commit"));
             if (targetCommitId.length() == 0) {
@@ -1604,6 +1760,309 @@ public class NexusJLink {
         String category = MiniJson.text(choice.status, "category");
         return "DRAWING".equalsIgnoreCase(category)
             || choice.fileName().toLowerCase().endsWith(".drw");
+    }
+
+    private static void delegatedCheckin() throws Exception {
+        List<Object> users = api.delegatedDesigners();
+        if (users.isEmpty()) {
+            NexusDialogs.info("No designers have commit permission in this project.", "Nexus Check In");
+            return;
+        }
+        Object[] names = new Object[users.size()];
+        for (int index = 0; index < users.size(); index++) {
+            names[index] = MiniJson.text(MiniJson.object(users.get(index)), "username");
+        }
+        Object designer = NexusDialogs.choose("Check out and commit on behalf of:",
+            "Nexus Check In", names, names[0]);
+        if (designer == null) return;
+        Map<String, LoadedModelInfo> loaded = loadedCreoModels();
+        Models sessionModels = session.ListModels();
+        if (sessionModels != null) {
+            for (int index = 0; index < sessionModels.getarraysize(); index++) {
+                addLoadedModel(loaded, sessionModels.get(index), "loaded session");
+            }
+        }
+        Map<String, LoadedModelInfo> submissionModels = new LinkedHashMap<String, LoadedModelInfo>();
+        for (LoadedModelInfo info : loaded.values()) {
+            Model generic = delegatedGenericModel(info.model);
+            String name = delegatedModelFileName(generic).toLowerCase(java.util.Locale.ROOT);
+            String instance = logicalCreoFileName(info.model.GetFileName());
+            String context = name.equalsIgnoreCase(instance) ? info.source
+                : info.source + " | Generic for " + instance;
+            if (!submissionModels.containsKey(name)) {
+                submissionModels.put(name, new LoadedModelInfo(generic, context));
+            }
+        }
+        loaded = submissionModels;
+        List<LoadedModelInfo> rows = new ArrayList<LoadedModelInfo>();
+        List<Object> labels = new ArrayList<Object>();
+        List<String> availablePaths = new ArrayList<String>();
+        Map<String, Object> dependencies = new LinkedHashMap<String, Object>();
+        int designerId = 0;
+        for (Object raw : users) {
+            Map<String, Object> user = MiniJson.object(raw);
+            if (String.valueOf(designer).equals(MiniJson.text(user, "username"))) designerId = MiniJson.integer(user, "id");
+        }
+        for (LoadedModelInfo info : loaded.values()) {
+            String name = delegatedModelFileName(info.model).toLowerCase(java.util.Locale.ROOT);
+            if (!isNewModelFile(name)) continue;
+            File source = delegatedModelSource(info.model);
+            Map<String, Object> status = api.resolveCad(name);
+            String lifecycle = MiniJson.text(status, "lifecycle_state");
+            int owner = MiniJson.integer(status, "checked_out_by");
+            boolean eligible = source != null && MiniJson.bool(status, "managed")
+                && (owner == 0 || owner == designerId)
+                && !"RELEASED".equalsIgnoreCase(lifecycle) && !"OBSOLETE".equalsIgnoreCase(lifecycle);
+            String description = source == null ? "Save this model to disk before check-in."
+                : !MiniJson.bool(status, "managed") ? "No managed CAD identity in the active project."
+                : owner != 0 && owner != designerId ? "Checked out by another designer."
+                : !eligible ? "Revise or resolve the lifecycle before check-in."
+                : "Save and submit as " + designer + "; CAD marked Skip will not be included.";
+            String revision = MiniJson.text(status, "revision");
+            labels.add(new NexusDialogs.ChecklistItem(name + "    Rev " + revision + "." + MiniJson.integer(status, "iteration"),
+                description, !eligible ? NexusDialogs.ChecklistItem.BLOCKED
+                    : info.modified() ? NexusDialogs.ChecklistItem.MODIFIED : NexusDialogs.ChecklistItem.READY,
+                eligible, description, info.source + " | " + (source == null ? "No saved file" : source.getCanonicalPath())));
+            rows.add(info);
+            if (source != null) availablePaths.add(source.getCanonicalPath());
+            dependencies.put(name, delegatedModelDependencies(info.model));
+        }
+        if (rows.isEmpty()) {
+            NexusDialogs.info("Open Creo models or drawings before checking in session files.", "Nexus Check In");
+            return;
+        }
+        boolean[] defaults = new boolean[rows.size()];
+        NexusDialogs.ChecklistResult selection = NexusDialogs.checklist(
+            "Session files    Designer: " + designer + "    Select files to check in. Skip excludes a file even when it is a dependency.",
+            "Nexus Check In", labels.toArray(), defaults, "Check-in comment:");
+        if (selection == null || selection.selectedIndexes.length == 0 || selection.note.trim().length() == 0) return;
+        List<String> paths = new ArrayList<String>();
+        Set<Integer> selectedRows = new LinkedHashSet<Integer>();
+        for (int index : selection.selectedIndexes) {
+            selectedRows.add(Integer.valueOf(index));
+            paths.add(delegatedModelSource(rows.get(index).model).getCanonicalPath());
+        }
+        List<String> skippedNames = new ArrayList<String>();
+        for (int index = 0; index < rows.size(); index++) {
+            if (!selectedRows.contains(Integer.valueOf(index))) skippedNames.add(delegatedModelFileName(rows.get(index).model));
+        }
+        Map<String, Object> body = new LinkedHashMap<String, Object>();
+        body.put("designer", String.valueOf(designer));
+        body.put("note", selection.note.trim());
+        body.put("paths", paths);
+        body.put("available_paths", availablePaths);
+        body.put("dependencies", dependencies);
+        body.put("skipped_file_names", skippedNames);
+        Map<String, Object> plan = api.delegatedSessionCheckin("plan", body);
+        List<Object> missingItems = MiniJson.array(plan.get("missing_item_checkouts"));
+        if (!missingItems.isEmpty()) {
+            StringBuilder message = new StringBuilder("These Items are not checked out by " + designer + ":\n\n");
+            List<Integer> itemIds = new ArrayList<Integer>();
+            for (Object raw : missingItems) {
+                Map<String, Object> item = MiniJson.object(raw);
+                int itemId = MiniJson.integer(item, "item_id");
+                itemIds.add(Integer.valueOf(itemId));
+                String itemName = MiniJson.text(item, "item_name");
+                message.append(itemName.length() == 0 ? "Unnamed Item" : itemName)
+                    .append(" - ").append(MiniJson.array(item.get("cad_file_names"))).append("\n");
+            }
+            message.append("\nCheck out these Items now as ").append(designer).append(" to continue?");
+            if (!NexusDialogs.confirm(message.toString(), "Check Out Items Now", javax.swing.JOptionPane.QUESTION_MESSAGE)) return;
+            body.put("checkout_item_ids", itemIds);
+        }
+        body.put("expected_cad_document_ids", plan.get("cad_document_ids"));
+        StringBuilder summary = new StringBuilder("Designer: " + designer + "\n\nFiles to save and submit:\n");
+        for (Object raw : MiniJson.array(plan.get("paths"))) {
+            String path = String.valueOf(raw);
+            summary.append(paths.contains(path) ? "Selected: " : "Required dependency: ").append(path).append("\n");
+        }
+        summary.append("\nNexus will acquire missing CAD and Item checkouts, save modified session models, and stage one Pending commit.");
+        summary.append("\nIf saving or staging fails, acquired checkouts remain available for correction and retry.");
+        if (!NexusDialogs.confirm(summary.toString(), "Review Required Dependencies", javax.swing.JOptionPane.QUESTION_MESSAGE)) return;
+        Map<String, Object> checkedOut = api.delegatedSessionCheckin("checkout", body);
+        List<String> finalPaths = new ArrayList<String>();
+        List<Object> savingOrder = new ArrayList<Object>();
+        for (Object raw : MiniJson.array(checkedOut.get("paths"))) {
+            if (!logicalCreoFileName(new File(String.valueOf(raw)).getName()).toLowerCase(java.util.Locale.ROOT).endsWith(".drw")) savingOrder.add(raw);
+        }
+        for (Object raw : MiniJson.array(checkedOut.get("paths"))) {
+            if (logicalCreoFileName(new File(String.valueOf(raw)).getName()).toLowerCase(java.util.Locale.ROOT).endsWith(".drw")) savingOrder.add(raw);
+        }
+        for (Object raw : savingOrder) {
+            File file = new File(String.valueOf(raw));
+            String name = logicalCreoFileName(file.getName()).toLowerCase(java.util.Locale.ROOT);
+            LoadedModelInfo info = loaded.get(name);
+            if (info != null && info.modified()) {
+                String previousDirectory = session.GetCurrentDirectory();
+                delegatedSavingModel.set(info.model);
+                try {
+                    session.ChangeDirectory(file.getParent());
+                    info.model.Save();
+                } finally {
+                    delegatedSavingModel.remove();
+                    session.ChangeDirectory(previousDirectory);
+                }
+                file = delegatedModelSource(info.model, true);
+                if (file == null) throw new IllegalStateException("Creo did not save " + name);
+            }
+            finalPaths.add(file.getCanonicalPath());
+            if (info != null) dependencies.put(name, delegatedModelDependencies(info.model));
+        }
+        // Saved Creo models may have advanced their numeric file suffix.
+        body.put("paths", finalPaths);
+        body.put("available_paths", finalPaths);
+        Map<Integer, Model> outputModels = new LinkedHashMap<Integer, Model>();
+        for (String path : finalPaths) {
+            String name = logicalCreoFileName(new File(path).getName()).toLowerCase(java.util.Locale.ROOT);
+            LoadedModelInfo info = loaded.get(name);
+            Model model = info == null ? loadCheckinOutputModel(path) : info.model;
+            outputModels.put(Integer.valueOf(MiniJson.integer(api.resolveCad(name), "id")), model);
+        }
+        body.put("generated_outputs", exportCheckinOutputs(outputModels));
+        Map<String, Object> result = api.delegatedSessionCheckin("", body);
+        NexusDialogs.info("Files staged as " + designer + " in Pending commit "
+            + MiniJson.text(MiniJson.object(result.get("pending_commit")), "commit_id")
+            + ". Approval and merge are still required.", "Nexus Check In");
+    }
+
+    private static File delegatedModelSource(Model model) throws Exception {
+        return delegatedModelSource(model, false);
+    }
+
+    private static Model loadCheckinOutputModel(String sourcePath) throws Exception {
+        if (sourcePath == null || sourcePath.length() == 0) throw new IllegalStateException("No saved CAD source is available for output export.");
+        File source = new File(sourcePath).getCanonicalFile();
+        ModelDescriptor descriptor = pfcModel.ModelDescriptor_CreateFromFileName(logicalCreoFileName(source.getName()));
+        Model model = session.GetModelFromDescr(descriptor);
+        if (model == null) {
+            String previous = session.GetCurrentDirectory();
+            try {
+                session.ChangeDirectory(source.getParent());
+                model = session.RetrieveModel(descriptor);
+            } finally { session.ChangeDirectory(previous); }
+        }
+        if (model == null || !modelIsInsideWorkspace(model, source.getParent())) {
+            throw new IllegalStateException("Open the selected CAD source before exporting its outputs: " + sourcePath);
+        }
+        return model;
+    }
+
+    private static List<Map<String, Object>> exportCheckinOutputs(Map<Integer, Model> models) throws Exception {
+        Map<String, Object> targets = api.checkinOutputTargets(new ArrayList<Integer>(models.keySet()));
+        Set<Integer> attachable = new LinkedHashSet<Integer>();
+        for (Object value : MiniJson.array(targets.get("cad_document_ids"))) attachable.add(Integer.valueOf(jsonInteger(value)));
+        List<String> unassociated = new ArrayList<String>();
+        for (Object value : MiniJson.array(targets.get("unassociated_cad_document_ids"))) {
+            Model model = models.get(Integer.valueOf(jsonInteger(value)));
+            if (model != null) unassociated.add(logicalModelFileName(model));
+        }
+        if (!unassociated.isEmpty()) NexusDialogs.info("These CAD Documents have no associated Item:\n\n"
+            + joinList(unassociated, "\n") + "\n\nTheir native CAD files will be checked in. Associate them with Items to attach PDF/STEP outputs.", "Check-in Outputs");
+        localExportActive = true;
+        try { return NexusDeliverableExporter.exportForCheckin(session, models, attachable); }
+        finally { localExportActive = false; }
+    }
+
+    static String checkinOutputIdentity(Model model) throws Exception {
+        return delegatedModelFileName(delegatedGenericModel(model));
+    }
+
+    private static File delegatedModelSource(Model model, boolean latestSaved) throws Exception {
+        String origin = model.GetOrigin();
+        if (origin == null || origin.trim().length() == 0) return null;
+        if (!new File(origin).isAbsolute()) return null;
+        File originFile = new File(origin).getCanonicalFile();
+        String name = delegatedModelFileName(model);
+        if (!latestSaved && originFile.isFile() && originFile.getName().matches(".*\\.(prt|asm|drw)\\.[0-9]+$")
+            && name.equalsIgnoreCase(logicalCreoFileName(originFile.getName()))) return originFile;
+        File directory = originFile.isDirectory() ? originFile : originFile.getParentFile();
+        if (directory == null) return null;
+        File best = null;
+        int version = -1;
+        File[] files = directory.listFiles();
+        if (files != null) for (File candidate : files) {
+            if (!candidate.isFile() || !candidate.getName().matches(".*\\.(prt|asm|drw)\\.[0-9]+$")) continue;
+            if (!name.equalsIgnoreCase(logicalCreoFileName(candidate.getName()))) continue;
+            int current = Integer.parseInt(candidate.getName().substring(candidate.getName().lastIndexOf('.') + 1));
+            if (current > version) { version = current; best = candidate.getCanonicalFile(); }
+        }
+        return best;
+    }
+
+    private static List<String> delegatedModelDependencies(Model model) throws Exception {
+        Set<String> names = new LinkedHashSet<String>();
+        Dependencies dependencies = model.ListDependencies();
+        if (dependencies != null) for (int index = 0; index < dependencies.getarraysize(); index++) {
+            Dependency dependency = dependencies.get(index);
+            if (dependency == null || dependency.GetDepModel() == null) continue;
+            ModelDescriptor descriptor = dependency.GetDepModel();
+            Model child = session.GetModelFromDescr(descriptor);
+            String name = (child == null
+                ? delegatedDescriptorFileName(descriptor)
+                : delegatedModelFileName(delegatedGenericModel(child))).toLowerCase(java.util.Locale.ROOT);
+            if (isNewModelFile(name)) names.add(name);
+        }
+        if (model instanceof Model2D) {
+            Models references = ((Model2D) model).ListModels();
+            if (references != null) for (int index = 0; index < references.getarraysize(); index++) {
+                String name = delegatedModelFileName(delegatedGenericModel(references.get(index))).toLowerCase(java.util.Locale.ROOT);
+                if (isNewModelFile(name)) names.add(name);
+            }
+        }
+        return new ArrayList<String>(names);
+    }
+
+    private static String delegatedModelFileName(Model model) throws Exception {
+        String raw = model.GetFileName();
+        String instance = logicalCreoFileName(raw);
+        String generic = genericFamilyFileName(model, raw, instance);
+        return generic.length() == 0 ? instance : generic;
+    }
+
+    private static String delegatedDescriptorFileName(ModelDescriptor descriptor) throws Exception {
+        String raw = descriptor.GetFileName();
+        String instance = logicalCreoFileName(raw);
+        String generic = descriptor.GetGenericName();
+        if (generic == null || generic.trim().length() == 0) {
+            int start = raw == null ? -1 : raw.lastIndexOf('<');
+            int end = raw == null ? -1 : raw.lastIndexOf('>');
+            generic = start >= 0 && end > start ? raw.substring(start + 1, end) : "";
+        }
+        if (generic.trim().length() == 0) return instance;
+        String extension = instance.replaceFirst("(?i)^.*(\\.(?:prt|asm|drw))$", "$1");
+        if (extension.equals(instance)) return instance;
+        return logicalCreoFileName(generic.toLowerCase(java.util.Locale.ROOT).endsWith(extension.toLowerCase(java.util.Locale.ROOT))
+            ? generic : generic + extension);
+    }
+
+    private static Model delegatedGenericModel(Model model) throws Exception {
+        Model current = model;
+        Set<String> visited = new LinkedHashSet<String>();
+        while (current instanceof Solid) {
+            String instance = logicalCreoFileName(current.GetFileName());
+            if (!visited.add(instance.toLowerCase(java.util.Locale.ROOT))) {
+                throw new IllegalStateException("Cyclic Creo family-table parents for " + instance);
+            }
+            String target = delegatedModelFileName(current);
+            if (target.equalsIgnoreCase(instance)) return current;
+            Model parent = null;
+            try {
+                com.ptc.pfc.pfcFamily.FamilyMember familyParent = ((Solid) current).GetParent();
+                if (familyParent instanceof Model) parent = (Model) familyParent;
+            } catch (jxthrowable ignored) {
+                // Some maintenance releases expose only the generic descriptor.
+            }
+            if (parent == null) {
+                ModelDescriptor descriptor = ((Solid) current).GetTopGenericInfo();
+                if (descriptor != null) parent = session.GetModelFromDescr(descriptor);
+            }
+            if (parent == null) {
+                throw new IllegalStateException("Creo did not expose the generic model " + target
+                    + " for family instance " + instance + ". Load the generic model and retry.");
+            }
+            current = parent;
+        }
+        return current;
     }
 
     private static List<CheckinChoice> checkinChoices(Map<String, Object> workspace)
@@ -2373,6 +2832,317 @@ public class NexusJLink {
         }
     }
 
+    /**
+     * Loads user-selected Creo drawings sequentially into the active Creo session
+     * without creating drawing windows.
+     *
+     * Only versioned drawing files matching <name>.drw.<integer> are shown.
+     * For each logical drawing name, only the numerically highest iteration
+     * present directly in the selected directory is offered for selection.
+     *
+     * The selected iteration is explicitly assigned to ModelDescriptor using
+     * SetFileVersion(), rather than relying on Creo to infer the latest version.
+     * Models are retrieved but not displayed or erased, so they remain in session
+     * memory without consuming additional Creo drawing windows.
+     */
+    private static void openAllDrawings() throws Exception {
+        // 1. Ask the user for the directory to scan.
+        JFileChooser directoryChooser = new JFileChooser();
+        directoryChooser.setDialogTitle("Select Drawings Directory");
+        directoryChooser.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
+        directoryChooser.setAcceptAllFileFilterUsed(false);
+
+        int directoryResult = directoryChooser.showOpenDialog(null);
+        if (directoryResult != JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+
+        File directory = directoryChooser.getSelectedFile();
+        if (directory == null || !directory.isDirectory()) {
+            throw new IllegalStateException("The selected drawings directory is invalid.");
+        }
+
+        // 2. Scan this directory only; do not recurse into subdirectories.
+        File[] directoryFiles = directory.listFiles();
+        if (directoryFiles == null) {
+            throw new IllegalStateException(
+                "Cannot read the selected directory:\n" + directory.getAbsolutePath()
+            );
+        }
+
+        Pattern versionPattern = Pattern.compile("(?i)^(.+\\.drw)\\.(\\d+)$");
+        Map<String, File> latestFiles = new LinkedHashMap<String, File>();
+        Map<String, BigInteger> latestIterations =
+            new LinkedHashMap<String, BigInteger>();
+
+        for (File file : directoryFiles) {
+            if (!file.isFile()) {
+                continue;
+            }
+
+            Matcher matcher = versionPattern.matcher(file.getName());
+            if (!matcher.matches()) {
+                continue;
+            }
+
+            String logicalDrawingName = matcher.group(1).toLowerCase(
+                java.util.Locale.ENGLISH
+            );
+            BigInteger iteration = new BigInteger(matcher.group(2));
+            BigInteger previousIteration = latestIterations.get(logicalDrawingName);
+
+            if (previousIteration == null
+                || iteration.compareTo(previousIteration) > 0) {
+                latestIterations.put(logicalDrawingName, iteration);
+                latestFiles.put(logicalDrawingName, file);
+            }
+        }
+
+        if (latestFiles.isEmpty()) {
+            NexusDialogs.info(
+                "No versioned Creo drawings were found in the selected directory.\n\n"
+                    + "Expected filename format: DrawingName.drw.N",
+                "Nexus - Open Selected Drawings"
+            );
+            return;
+        }
+
+        // Build a canonical-path allow-list for the latest iterations only.
+        final Set<String> latestPaths = new LinkedHashSet<String>();
+        List<File> latestDrawingFiles =
+            new ArrayList<File>(latestFiles.values());
+
+        for (File file : latestDrawingFiles) {
+            latestPaths.add(file.getCanonicalPath().toLowerCase(
+                java.util.Locale.ENGLISH
+            ));
+        }
+
+        // 3. Show a multi-select file chooser containing latest iterations only.
+        JFileChooser fileChooser = new JFileChooser();
+        fileChooser.setDialogTitle("Select Latest Creo Drawings to Open");
+        fileChooser.setCurrentDirectory(directory);
+        fileChooser.setFileSelectionMode(JFileChooser.FILES_ONLY);
+        fileChooser.setMultiSelectionEnabled(true);
+        fileChooser.setAcceptAllFileFilterUsed(false);
+        fileChooser.setApproveButtonText("Open Selected Drawings");
+        fileChooser.setFileFilter(new FileFilter() {
+            public boolean accept(File file) {
+                if (file.isDirectory()) {
+                    return true;
+                }
+                try {
+                    String canonicalPath = file.getCanonicalPath().toLowerCase(
+                        java.util.Locale.ENGLISH
+                    );
+                    return latestPaths.contains(canonicalPath);
+                } catch (Exception ignored) {
+                    return false;
+                }
+            }
+
+            public String getDescription() {
+                return "Latest Creo drawing iterations (*.drw.N)";
+            }
+        });
+
+        int fileResult = fileChooser.showOpenDialog(null);
+        if (fileResult != JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+
+        File[] selectedFiles = fileChooser.getSelectedFiles();
+        if (selectedFiles == null || selectedFiles.length == 0) {
+            File selectedFile = fileChooser.getSelectedFile();
+            if (selectedFile != null) {
+                selectedFiles = new File[] { selectedFile };
+            }
+        }
+
+        if (selectedFiles == null || selectedFiles.length == 0) {
+            return;
+        }
+
+        // Validate selection against the allow-list and sort for predictable order.
+        List<File> drawings = new ArrayList<File>();
+        for (File file : selectedFiles) {
+            if (file == null || !file.isFile()) {
+                continue;
+            }
+            String canonicalPath = file.getCanonicalPath().toLowerCase(
+                java.util.Locale.ENGLISH
+            );
+            if (latestPaths.contains(canonicalPath)) {
+                drawings.add(file);
+            }
+        }
+
+        if (drawings.isEmpty()) {
+            NexusDialogs.info(
+                "No valid latest drawing iterations were selected.",
+                "Nexus - Open Selected Drawings"
+            );
+            return;
+        }
+
+        Collections.sort(drawings, new Comparator<File>() {
+            public int compare(File first, File second) {
+                return first.getName().compareToIgnoreCase(second.getName());
+            }
+        });
+
+        // 4. Confirm the selected files before changing Creo's working directory.
+        StringBuilder confirmation = new StringBuilder();
+        confirmation.append("Selected drawings: ").append(drawings.size());
+        confirmation.append("\n\n");
+        for (File drawing : drawings) {
+            confirmation.append(" - ").append(drawing.getName()).append("\n");
+        }
+        confirmation.append("\nLoading mode: sequential into Creo session.");
+        confirmation.append("\nNo drawing windows will be created; loaded models remain in session.");
+
+        if (!NexusDialogs.confirm(
+            confirmation.toString(),
+            "Nexus - Open Selected Drawings",
+            JOptionPane.QUESTION_MESSAGE
+        )) {
+            return;
+        }
+
+        // Preserve the selected Nexus workspace directory, if one exists.
+        String workspacePath = selectedWorkspace == null
+            ? null
+            : MiniJson.text(selectedWorkspace, "path");
+
+        // Keep Java references while the command runs. Creo also retains each
+        // successfully retrieved model in its session until it is explicitly erased.
+        List<Model> retainedDrawings = new ArrayList<Model>();
+        int loadedCount = 0;
+        int failedCount = 0;
+        List<String> failures = new ArrayList<String>();
+        List<String> loadedNames = new ArrayList<String>();
+
+        try {
+            // RetrieveModel() uses Creo's standard directory. Set the selected
+            // directory first, and set the exact file iteration on each descriptor.
+            session.ChangeDirectory(directory.getAbsolutePath());
+
+            for (File drawingFile : drawings) {
+                String drawingName = drawingFile.getName();
+
+                try {
+                    Matcher selectedMatcher = versionPattern.matcher(drawingName);
+                    if (!selectedMatcher.matches()) {
+                        throw new IllegalStateException(
+                            "The selected file does not have a valid .drw.N iteration suffix."
+                        );
+                    }
+
+                    String logicalName = selectedMatcher.group(1);
+                    BigInteger iterationValue = new BigInteger(selectedMatcher.group(2));
+                    if (iterationValue.compareTo(BigInteger.valueOf(Integer.MAX_VALUE)) > 0) {
+                        throw new IllegalStateException(
+                            "Creo J-Link file iteration exceeds the supported integer range: "
+                                + iterationValue.toString()
+                        );
+                    }
+                    int iteration = iterationValue.intValue();
+
+                    // Creo cannot keep two iterations of the same logical model
+                    // loaded simultaneously. Do not erase or replace a model that
+                    // was already present in the user's session.
+                    Model alreadyLoaded = findSessionModel(logicalName);
+                    if (alreadyLoaded != null) {
+                        throw new IllegalStateException(
+                            "A model with this logical name is already loaded in Creo: "
+                                + logicalName
+                                + ". Close it manually before loading this selected iteration."
+                        );
+                    }
+
+                    ModelDescriptor descriptor =
+                        pfcModel.ModelDescriptor_CreateFromFileName(logicalName);
+                    descriptor.SetFileVersion(Integer.valueOf(iteration));
+
+                    // Retrieve the exact selected iteration into the Creo session.
+                    // IMPORTANT: Do not call Display(), CreateModelWindow(),
+                    // Window.Close(), or Model.Erase() here. RetrieveModel loads
+                    // the model into session memory without creating a drawing window.
+                    Model drawingModel = session.RetrieveModel(descriptor);
+                    if (drawingModel == null) {
+                        throw new IllegalStateException(
+                            "Creo could not retrieve iteration " + iteration
+                                + " of " + logicalName + "."
+                        );
+                    }
+
+                    // Retain the model reference and leave the model loaded in Creo.
+                    retainedDrawings.add(drawingModel);
+                    loadedCount++;
+                    loadedNames.add(drawingName);
+
+                    System.out.println(
+                        "Nexus: Loaded drawing into Creo session (no window): "
+                            + drawingName + " (iteration " + iteration + ")."
+                    );
+
+                } catch (Throwable error) {
+                    failedCount++;
+                    String message = error.getMessage();
+                    if (message == null || message.trim().length() == 0) {
+                        message = error.toString();
+                    }
+                    failures.add(drawingName + " - " + message);
+
+                    System.out.println(
+                        "Nexus: Failed to load drawing " + drawingName + ": " + message
+                    );
+                }
+            }
+
+        } finally {
+            if (workspacePath != null && workspacePath.trim().length() > 0) {
+                try {
+                    session.ChangeDirectory(workspacePath);
+                } catch (Throwable restoreError) {
+                    System.out.println(
+                        "Nexus: Could not restore workspace directory: "
+                            + restoreError.getMessage()
+                    );
+                }
+            }
+        }
+
+        // Report session loading results. All successfully retrieved drawings
+        // remain loaded in Creo; no drawing windows were created.
+        StringBuilder report = new StringBuilder();
+        report.append("Drawing session loading completed.\n\n");
+        report.append("Selected: ").append(drawings.size());
+        report.append("\nLoaded into Creo session: ").append(loadedCount);
+        report.append("\nFailed: ").append(failedCount);
+        report.append("\nAdditional drawing windows created: 0");
+        report.append("\nModels erased: 0");
+
+        if (!loadedNames.isEmpty()) {
+            report.append("\n\nLoaded drawings:");
+            for (String loadedName : loadedNames) {
+                report.append("\n- ").append(loadedName);
+            }
+        }
+
+        if (!failures.isEmpty()) {
+            report.append("\n\nFailed drawings:");
+            for (String failure : failures) {
+                report.append("\n- ").append(failure);
+            }
+        }
+
+        NexusDialogs.info(
+            report.toString(),
+            "Nexus - Open Selected Drawings"
+        );
+    }
+
     private static void activateModel(Model model) throws Exception {
         if (model == null) {
             throw new IllegalStateException("Creo returned an empty model.");
@@ -2448,7 +3218,7 @@ public class NexusJLink {
         if (genericName.length() == 0) return "";
 
         String extension = instanceFileName.replaceFirst(
-            "^.*(\\.(?:prt|asm|drw))$", "$1"
+            "(?i)^.*(\\.(?:prt|asm|drw))$", "$1"
         );
         if (extension.equals(instanceFileName)) return instanceFileName;
         String genericFileName = genericName;

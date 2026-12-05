@@ -3474,6 +3474,7 @@ class BomService(BaseService):
         workspace_machine_id: str | None = None,
         checkout_item_ids: list[int] | tuple[int, ...] | None = None,
         explicit_item_checkout: bool = False,
+        checkout_related_drawings: bool = True,
     ) -> Dict:
         """Check out CAD and coordinate every affected Item working copy."""
         cad_document_id = int(cad_document_id)
@@ -3594,7 +3595,7 @@ class BomService(BaseService):
                 workspace_machine_id=workspace_machine_id,
                 connection=connection,
             )
-            if str(document.get("category") or "").upper() != "DRAWING":
+            if checkout_related_drawings and str(document.get("category") or "").upper() != "DRAWING":
                 for drawing in self.pdm_service.repo.list_related_drawings(cad_document_id) or []:
                     drawing_id = int(drawing["id"])
                     drawing_owner = drawing.get("checked_out_by")

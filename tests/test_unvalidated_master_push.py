@@ -51,6 +51,10 @@ class UnvalidatedMasterPushTests(unittest.TestCase):
             "part.prt.5": {"path": "frozen/part.prt.5", "sha256": hashlib.sha256(frozen.read_bytes()).hexdigest()},
         }
         self.service.emit_project_event = Mock()
+        self.service._finalize_master_publication = Mock(side_effect=lambda rows, files, working:
+            self.service.commit_repository.mark_integrated_under_development(
+                "draft", 7, int(self.service.session.user_id), [int(row["id"]) for row in rows],
+                published_files=files))
         self.session_patch = patch("core.services.permission_decorators.SessionManager", return_value=self.service.session)
         self.permission_patch = patch("core.services.permission_decorators.PermissionRepository", return_value=self.permissions)
         self.session_patch.start()
@@ -199,6 +203,28 @@ class UnvalidatedMasterPushTests(unittest.TestCase):
         self.assertEqual(MasterWorkService.native_path(self.root, MasterWorkService.read_manifest(self.root)["files"]["part.prt"]).read_bytes(), self.frozen.read_bytes())
         self.assertTrue(self.frozen.exists())
 
+    def test_approved_master_callback_runs_after_publication_and_rolls_back_on_checkin_failure(self):
+        from core.services.merge_service import MergeService
+        merge = object.__new__(MergeService)
+        merge.working_dir = str(self.root)
+        merge.commits_dir = str(self.root / "commits")
+        merge.session = self.service.session
+        commit = SimpleNamespace(id=10, filename="part.prt.5", commit_id="draft", part_id=11, cad_document_id=21)
+        snapshot = self.service.snapshot_service.verify_pending_snapshot.return_value["part.prt.5"]
+        called = []
+        def checkin():
+            manifest = MasterWorkService.read_manifest(self.root)
+            published = MasterWorkService.native_path(self.root, manifest["files"]["part.prt"])
+            self.assertEqual(self.frozen.read_bytes(), published.read_bytes())
+            called.append(True)
+            raise RuntimeError("Item check-in failed")
+        with self.assertRaisesRegex(RuntimeError, "Item check-in failed"):
+            merge._publish_approved_master([commit], {10: snapshot}, on_published=checkin)
+        self.assertEqual([True], called)
+        self.assertFalse(MasterWorkService.manifest_path(self.root).exists())
+        self.assertFalse((self.root / "part.prt.1").exists())
+        self.assertTrue(self.frozen.exists())
+
     def test_pending_admin_ui_push_calls_development_action_without_approval_prompt(self):
         import ast
         from types import MethodType
@@ -226,6 +252,50 @@ class UnvalidatedMasterPushTests(unittest.TestCase):
         commit_service.push_unvalidated_to_master.assert_called_once_with("draft")
         ui.merge_service.excute_merge_by_commit_id.assert_not_called()
         prompt.getMultiLineText.assert_not_called()
+
+    def _queued_validated_push(self):
+        import ast
+        from types import MethodType
+        page_path = Path(__file__).resolve().parents[1] / "pages" / "commit_page.py"
+        tree = ast.parse(page_path.read_text(encoding="utf-8"))
+        page_type = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "CommitPage")
+        method = next(node for node in page_type.body if isinstance(node, ast.FunctionDef) and node.name == "push_to_master")
+        messages = Mock()
+        namespace = {"QMessageBox": messages, "QInputDialog": Mock()}
+        exec(compile(ast.Module(body=[method], type_ignores=[]), str(page_path), "exec"), namespace)
+        ui = SimpleNamespace(session=SimpleNamespace(project_id=7, user_id=3, is_admin=False),
+            is_designer=False, commit_service=Mock(), merge_service=Mock(), _run_processing_task=Mock(),
+            _refresh_pdm_rows_after_merge=Mock(), _set_pending_commit_groups=Mock(), load_commit_history=Mock())
+        ui.commit_service.get_pending_commits_grouped.return_value = []
+        ui.merge_service.excute_merge_by_commit_id.return_value = {"affected_part_ids": [11], "affected_cad_document_ids": [21]}
+        done, failed = Mock(), Mock()
+        started = MethodType(namespace["push_to_master"], ui)(
+            {"commit_id": "validated", "status": "Validated", "project_id": 7}, on_success=done, on_error=failed)
+        self.assertTrue(started)
+        done.assert_not_called()
+        failed.assert_not_called()
+        return ui, done, failed, messages
+
+    def test_validated_push_closes_review_only_after_publication_and_refresh_succeed(self):
+        ui, done, failed, _messages = self._queued_validated_push()
+        _label, work, success, _error = ui._run_processing_task.call_args.args
+        result = work()
+        ui.merge_service.excute_merge_by_commit_id.assert_called_once_with("validated", "")
+        ui.commit_service.reject_cad_submission.assert_not_called()
+        finish = success(result)
+        done.assert_not_called()
+        for step in finish["steps"]:
+            step()
+        done.assert_called_once()
+        failed.assert_not_called()
+
+    def test_failed_push_keeps_review_open_and_restores_actions(self):
+        ui, done, failed, messages = self._queued_validated_push()
+        error = ui._run_processing_task.call_args.args[3]
+        error(ValueError("Cannot publish"))
+        done.assert_not_called()
+        failed.assert_called_once()
+        self.assertEqual("Merge Blocked", messages.warning.call_args.args[1])
 
 
 if __name__ == "__main__":

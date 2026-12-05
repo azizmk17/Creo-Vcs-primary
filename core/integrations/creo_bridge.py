@@ -37,6 +37,7 @@ from core.services.commit_service import CommitService
 from core.services.pdm_service import PdmService
 from core.services.project_service import ProjectService
 from core.session_manager import SessionManager
+from utils import is_creo_file
 
 
 API_VERSION = 1
@@ -132,6 +133,23 @@ class CreoBridgeController:
             return self.project_cad_documents()
         if method == "POST" and path == "/api/v1/checkin/plan":
             return self.checkin_plan(body)
+        if method == "POST" and path == "/api/v1/checkin/output-targets":
+            self._require_commit_permission()
+            service = self._commit_service()
+            eligible, unassociated = [], []
+            for cad_id in body.get("cad_document_ids") or []:
+                _user, _project, _row, document = self._document(int(cad_id))
+                target = eligible if service._item_ids_for_cad_commit(document) else unassociated
+                target.append(int(cad_id))
+            return {"cad_document_ids": eligible, "unassociated_cad_document_ids": unassociated}
+        if method == "GET" and path == "/api/v1/checkin/designers":
+            return self.delegated_designers()
+        if method == "POST" and path == "/api/v1/checkin/delegated":
+            return self.delegated_checkin(body)
+        if method == "POST" and path == "/api/v1/checkin/delegated/plan":
+            return self.delegated_checkin(body, plan_only=True)
+        if method == "POST" and path == "/api/v1/checkin/delegated/checkout":
+            return self.delegated_checkin(body, checkout_only=True)
         if method == "POST" and path == "/api/v1/cad/register-new":
             return self.register_new_cad(body)
         if method == "POST" and path == "/api/v1/cad/structure/stage":
@@ -272,6 +290,12 @@ class CreoBridgeController:
             "id": int(self.session.user_id),
             "username": str(getattr(self.session, "username", "") or ""),
             "is_admin": bool(getattr(self.session, "is_admin", False)),
+            "can_delegate_checkin": bool(
+                getattr(self.session, "project_id", None) is not None
+                and self.permission_repo.user_has_permission(
+                    int(self.session.user_id), "merge", int(self.session.project_id)
+                )
+            ),
         }
         project_id = getattr(self.session, "project_id", None)
         if project_id is not None:
@@ -1666,6 +1690,260 @@ class CreoBridgeController:
             except (ValueError, PermissionError) as exc:
                 raise BridgeApiError(409, "cad_structure_conflict", str(exc)) from exc
 
+    def _require_delegated_checkin(self):
+        actor_id, project_id, project = self._require_commit_permission()
+        if not self.permission_repo.user_has_permission(actor_id, "merge", project_id):
+            raise BridgeApiError(
+                403, "permission_denied", "Only Master/Admin can submit CAD on behalf of another user."
+            )
+        return actor_id, project_id, project
+
+    def delegated_designers(self) -> dict:
+        _actor_id, project_id, _project = self._require_delegated_checkin()
+        users = self.project_service.get_users_for_project(project_id) or []
+        return {"designers": [
+            {"id": int(user["id"]), "username": str(user["username"])}
+            for user in users
+            if self.permission_repo.user_has_permission(int(user["id"]), "commit", project_id)
+        ]}
+
+    def _expand_delegated_sources(self, paths: list, body: dict, project_id: int) -> list[str]:
+        """Resolve drawing owners and recursive managed/session dependencies before staging."""
+        repo = self._pdm_service().repo
+        available = {}
+        available_paths = body.get("available_paths") or []
+        if not isinstance(available_paths, list) or len(available_paths) > 500:
+            raise BridgeApiError(400, "invalid_sources", "Supply at most 500 session source paths.")
+        for raw in [*paths, *available_paths]:
+            source = Path(str(raw)).expanduser().resolve()
+            logical = CadWorkspaceService.logical_name(source.name).casefold()
+            previous = available.get(logical)
+            if previous is not None and previous != source:
+                raise BridgeApiError(409, "duplicate_identity", f"Multiple source copies were supplied for {logical}.")
+            available[logical] = source
+        live_dependencies = body.get("dependencies") or {}
+        if not isinstance(live_dependencies, dict):
+            raise BridgeApiError(400, "invalid_dependencies", "Session dependencies must be a file-name mapping.")
+        skipped_names = body.get("skipped_file_names") or []
+        if not isinstance(skipped_names, list) or len(skipped_names) > 500:
+            raise BridgeApiError(400, "invalid_skipped_files", "Supply at most 500 skipped CAD file names.")
+        skipped = {CadWorkspaceService.logical_name(str(name)).casefold() for name in skipped_names}
+        pending = [Path(str(raw)).expanduser().resolve() for raw in paths]
+        selected = []
+        seen = set()
+        while pending:
+            source = pending.pop(0)
+            logical = CadWorkspaceService.logical_name(source.name).casefold()
+            if logical in skipped:
+                raise BridgeApiError(409, "selected_and_skipped", f"{logical} is marked Skip. Select it explicitly before submitting it.")
+            if logical in seen:
+                continue
+            seen.add(logical)
+            if len(seen) > 500:
+                raise BridgeApiError(400, "too_many_dependencies", "The submission exceeds 500 CAD Documents.")
+            selected.append(str(source))
+            document = repo.get_cad_document_by_file(project_id, logical)
+            if not document:
+                raise BridgeApiError(409, "cad_not_found", f"No managed CAD Document in the active project matches {logical}.")
+            required = live_dependencies.get(logical) or []
+            if not isinstance(required, list):
+                raise BridgeApiError(400, "invalid_dependencies", f"Dependencies for {logical} must be a list.")
+            required = list(required)
+            if str(document.get("category") or "").upper() == "DRAWING":
+                owner_id = document.get("drawing_owner_cad_document_id")
+                owner = repo.get_cad_document(int(owner_id)) if owner_id else None
+                if not owner:
+                    raise BridgeApiError(409, "drawing_model_required", f"{logical} has no valid bound PRT/ASM.")
+                if int(owner.get("project_id") or 0) != project_id:
+                    raise BridgeApiError(409, "wrong_project", "A drawing owner belongs to another project.")
+                required.append(str(owner.get("file_name") or ""))
+            if str(document.get("category") or "").upper() == "ASSEMBLY":
+                for member in repo.list_cad_members(int(document["id"])) or []:
+                    child = repo.get_cad_document(int(member["child_cad_document_id"])) or {}
+                    if int(child.get("project_id") or 0) != project_id:
+                        raise BridgeApiError(409, "wrong_project", f"A dependency of {logical} is missing or belongs to another project.")
+                    required.append(str(child.get("file_name") or ""))
+            for name in required:
+                name = CadWorkspaceService.logical_name(str(name)).casefold()
+                if name in seen or name in skipped:
+                    continue
+                candidate = available.get(name)
+                if candidate is None:
+                    # A saved drawing/model supplied by an older client may still
+                    # have its required model alongside it, outside a workspace.
+                    matches = [entry for entry in source.parent.iterdir()
+                               if entry.is_file() and is_creo_file(entry.name)
+                               and CadWorkspaceService.logical_name(entry.name).casefold() == name]
+                    if matches:
+                        candidate = max(matches, key=lambda entry: int(entry.suffix[1:]))
+                        available[name] = candidate
+                if candidate is None:
+                    raise BridgeApiError(409, "dependency_source_required",
+                                         f"Load or save required dependency {name} for {logical} in the Creo session.")
+                pending.append(candidate)
+        return selected
+
+    def _cad_item_checkouts(self, prepared, designer_id: int, bom) -> list[dict]:
+        repo = self._pdm_service().repo
+        items = {}
+        for _source, document in prepared:
+            cad_id = int(document["id"])
+            item_ids = set(repo.list_checkout_target_item_ids(cad_id) or [])
+            item_ids.update(repo.list_cad_checkout_item_ids(cad_id) or [])
+            for item_id in item_ids:
+                items.setdefault(int(item_id), []).append(str(document.get("file_name") or cad_id))
+        missing = []
+        for item_id, cad_names in sorted(items.items()):
+            item = bom.bom_repo.get_by_id(item_id)
+            item_name = str(getattr(item, "name", "") or "").strip() or "Unnamed Item"
+            lock = bom.lock_repo.get_by_part(item_id)
+            if lock and int(lock.user_id) != designer_id:
+                raise BridgeApiError(409, "item_checkout_conflict",
+                                     f"Item '{item_name}' for {', '.join(cad_names)} is checked out by another user. "
+                                     "It must be checked out by the selected designer before committing.")
+            if not lock:
+                missing.append({"item_id": item_id, "item_name": item_name, "cad_file_names": cad_names})
+        return missing
+
+    def _checkin_outputs(self, body, documents, service):
+        """Associate generated outputs through the same Item mapping as Commit."""
+        outputs = body.get("generated_outputs") or []
+        if not isinstance(outputs, list) or len(outputs) > 1000:
+            raise BridgeApiError(400, "invalid_outputs", "Invalid generated output list.")
+        documents = {int(document["id"]): document for document in documents}
+        attachments = []
+        for output in outputs:
+            cad_id = int(output.get("cad_document_id") or 0)
+            document = documents.get(cad_id)
+            if not document:
+                raise BridgeApiError(409, "output_not_selected", "Generated outputs must belong to selected CAD Documents.")
+            kind = str(output.get("file_type") or "").upper()
+            path = Path(str(output.get("path") or "")).expanduser().resolve()
+            extension = path.suffix.casefold()
+            if (kind not in {"PDF", "STEP"} or not path.is_file()
+                    or (kind == "PDF" and extension != ".pdf")
+                    or (kind == "STEP" and extension not in {".step", ".stp"})):
+                raise BridgeApiError(400, "invalid_output_file", "A generated PDF/STEP file is missing or invalid.")
+            if kind == "PDF" and str(document.get("category") or "").upper() != "DRAWING":
+                raise BridgeApiError(400, "invalid_output_owner", "PDF output must belong to a selected drawing.")
+            item_ids = service._item_ids_for_cad_commit(document)
+            if not item_ids:
+                raise BridgeApiError(409, "output_item_required", f"Associate {document.get('file_name')} with an Item before attaching generated outputs.")
+            for item_id in item_ids:
+                attachments.append({"part_id": int(item_id), "file_type": kind,
+                                    "cad_document_id": cad_id,
+                                    "revision": str(output.get("revision") or "").strip(),
+                                    "preserve_filename": True,
+                                    "file_role": "exported_pdf" if kind == "PDF" else "exported_step",
+                                    "source_path": str(path), "filename": path.name,
+                                    "description": "Generated from Creo during check-in"})
+        return attachments
+
+    def delegated_checkin(self, body: dict, *, plan_only=False, checkout_only=False) -> dict:
+        """Stage external saved CAD as a designer, retaining the authenticated actor."""
+        with self._operation_lock:
+            actor_id, project_id, project = self._require_delegated_checkin()
+            service = self._commit_service()
+            designer = service.user_service.get_user_by_username(str(body.get("designer") or ""))
+            if not designer or not self.permission_repo.user_has_permission(
+                int(designer.id), "commit", project_id
+            ) or int(designer.id) not in {
+                int(user["id"]) for user in (self.project_service.get_users_for_project(project_id) or [])
+            }:
+                raise BridgeApiError(400, "invalid_designer", "Select a user assigned to this project with commit permission.")
+            note = str(body.get("note") or "").strip()
+            if not note:
+                raise BridgeApiError(400, "note_required", "A check-in comment is required.")
+            paths = body.get("paths")
+            if not isinstance(paths, list) or not 1 <= len(paths) <= 500:
+                raise BridgeApiError(400, "sources_required", "Select between one and 500 saved Creo files.")
+            paths = self._expand_delegated_sources(paths, body, project_id)
+            working_directory = str(project.get("working_directory") or "").strip()
+            if not working_directory:
+                raise BridgeApiError(409, "project_directory_required", "The active Nexus project has no working directory.")
+            prepared = []
+            seen = set()
+            repo = self._pdm_service().repo
+            for raw_path in paths:
+                source = Path(str(raw_path)).expanduser().resolve()
+                if not is_creo_file(source.name):
+                    raise BridgeApiError(
+                        400, "invalid_cad_file",
+                        f"Select a saved versioned Creo file such as part.prt.1: {source.name}",
+                    )
+                logical = CadWorkspaceService.logical_name(source.name)
+                extension = Path(logical).suffix.lstrip(".").casefold()
+                if not source.is_file() or not is_native_creo_file(source, extension):
+                    raise BridgeApiError(400, "invalid_cad_file", f"Not a saved native Creo file: {source.name}")
+                document = repo.get_cad_document_by_file(project_id, logical)
+                if not document:
+                    raise BridgeApiError(409, "cad_not_found", f"No managed CAD Document in the active project matches {source.name}.")
+                cad_id = int(document["id"])
+                if cad_id in seen:
+                    raise BridgeApiError(409, "duplicate_identity", f"Select only one copy of {logical}.")
+                seen.add(cad_id)
+                if str(document.get("lifecycle_state") or "WIP").upper() in {"RELEASED", "OBSOLETE"}:
+                    raise BridgeApiError(409, "lifecycle_conflict", f"{logical} must be editable before submission.")
+                owner = document.get("checked_out_by")
+                if owner is not None and int(owner) != int(designer.id):
+                    raise BridgeApiError(409, "not_checkout_owner", f"{logical} is checked out by a different designer.")
+                prepared.append((source, document))
+            for source, document in prepared:
+                if str(document.get("category") or "").upper() == "DRAWING":
+                    owner_id = int(document.get("drawing_owner_cad_document_id") or 0)
+                    if owner_id not in seen:
+                        raise BridgeApiError(409, "drawing_model_required",
+                                             f"The bound PRT/ASM for {source.name} was skipped. "
+                                             "Select the model explicitly or skip the drawing too. Skipped CAD will not be committed.")
+            attachments = self._checkin_outputs(body, [document for _source, document in prepared], service)
+            bom = self._bom_service()
+            missing_items = self._cad_item_checkouts(prepared, int(designer.id), bom)
+            plan = {"paths": [str(source) for source, _document in prepared],
+                    "cad_document_ids": sorted(seen), "designer": str(designer.username),
+                    "missing_item_checkouts": missing_items}
+            expected_ids = body.get("expected_cad_document_ids")
+            if expected_ids is not None and sorted(int(value) for value in expected_ids) != sorted(seen):
+                raise BridgeApiError(409, "dependencies_changed", "The dependency set changed after review. Review the session selection again.")
+            if plan_only:
+                return plan
+            confirmed_items = {int(value) for value in (body.get("checkout_item_ids") or [])}
+            if any(row["item_id"] not in confirmed_items for row in missing_items):
+                raise BridgeApiError(409, "item_checkout_required",
+                                     "Check out the related Items now under the selected designer before committing.",
+                                     {"missing_item_checkouts": missing_items})
+            for row in missing_items:
+                bom.checkout_part(row["item_id"], as_user_id=int(designer.id), exact_item=True, checkout_origin="ITEM")
+            # Model checkout coordinates its drawings and Items. Re-read each row
+            # because an earlier model may already have checked out its drawing.
+            for source, document in sorted(prepared, key=lambda item: str(item[1].get("category") or "").upper() == "DRAWING"):
+                current = repo.get_cad_document(int(document["id"])) or {}
+                if current.get("checked_out_by") is None:
+                    bom.checkout_pdm_cad_document(
+                        int(document["id"]), as_user_id=int(designer.id), explicit_item_checkout=True,
+                        checkout_related_drawings=False,
+                    )
+            if self._cad_item_checkouts(prepared, int(designer.id), bom):
+                raise BridgeApiError(409, "item_checkout_required", "Related Item checkout could not be verified. Check out the Items now before committing.")
+            if checkout_only:
+                return plan
+            result = service.commit_file(
+                os.path.join(working_directory, "commits"),
+                [str(source) for source, _document in prepared],
+                str(designer.username), note,
+                datetime.now().strftime("Creo check-in %Y-%m-%d %H%M%S"),
+                target_commit_id=str(body.get("target_commit_id") or "").strip() or None,
+                duplicate_action=str(body.get("duplicate_action") or "error"),
+                engineering_attachments=attachments,
+            )
+            service.emit_project_event(
+                "commit.staged_from_creo", entity_type="COMMIT", entity_id=result.get("commit_id"),
+                actor_user_id=actor_id,
+                payload={"commit_id": result.get("commit_id"), "designer_id": int(designer.id),
+                         "item_ids": result.get("affected_part_ids") or [],
+                         "cad_document_ids": sorted(seen), "status": "Pending", "source": "CREO_JLINK_DELEGATED"},
+            )
+            return {"pending_commit": result, "checkin": {"staged": True, "finalized": False}}
+
     def checkin(self, cad_document_id: int, body: dict) -> dict:
         with self._operation_lock:
             user_id, _project_id, project = self._require_commit_permission()
@@ -1717,6 +1995,11 @@ class CreoBridgeController:
                 document,
                 str(body.get("path") or "").strip(),
             )
+            missing_items = self._cad_item_checkouts([(source, document)], int(user_id), self._bom_service())
+            if missing_items:
+                raise BridgeApiError(409, "item_checkout_required",
+                                     "Check out the related Items now under your user before committing.",
+                                     {"missing_item_checkouts": missing_items})
             working_directory = str(project.get("working_directory") or "").strip()
             if not working_directory:
                 raise BridgeApiError(
@@ -1725,6 +2008,7 @@ class CreoBridgeController:
                     "The active Nexus project has no working directory.",
                 )
             commit_service = self._commit_service()
+            attachments = self._checkin_outputs(body, [document], commit_service)
             user = commit_service.user_service.get_user_by_id(int(user_id))
             designer = str(getattr(user, "username", "") or "").strip()
             if not designer:
@@ -1749,6 +2033,7 @@ class CreoBridgeController:
                     }],
                     target_commit_id=target_commit_id or None,
                     duplicate_action=duplicate_action,
+                    engineering_attachments=attachments,
                 )
             except ValueError as exc:
                 message = str(exc)

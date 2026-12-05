@@ -20,6 +20,30 @@ public class NexusApiClient {
         return request("GET", "/context", null);
     }
 
+    public List<Object> delegatedDesigners() throws Exception {
+        return MiniJson.array(request("GET", "/checkin/designers", null).get("designers"));
+    }
+
+    public Map<String, Object> delegatedCheckin(
+        String designer, List<String> paths, String note
+    ) throws Exception {
+        Map<String, Object> body = new LinkedHashMap<String, Object>();
+        body.put("designer", designer);
+        body.put("paths", paths);
+        body.put("note", note);
+        return request("POST", "/checkin/delegated", body);
+    }
+
+    public Map<String, Object> delegatedSessionCheckin(String phase, Map<String, Object> body) throws Exception {
+        return request("POST", "/checkin/delegated" + (phase.length() == 0 ? "" : "/" + phase), body);
+    }
+
+    public Map<String, Object> checkinOutputTargets(List<Integer> cadIds) throws Exception {
+        Map<String, Object> body = new LinkedHashMap<String, Object>();
+        body.put("cad_document_ids", cadIds);
+        return request("POST", "/checkin/output-targets", body);
+    }
+
     public List<Object> listWorkspaces() throws Exception {
         return MiniJson.array(request("GET", "/workspaces", null).get("workspaces"));
     }
@@ -126,6 +150,12 @@ public class NexusApiClient {
         String duplicateAction,
         List<Integer> batchCadDocumentIds
     ) throws Exception {
+        return checkinWithOutputs(cadId, workspaceId, path, note, targetCommitId, duplicateAction, batchCadDocumentIds, null);
+    }
+
+    public Map<String, Object> checkinWithOutputs(int cadId, String workspaceId, String path, String note,
+        String targetCommitId, String duplicateAction, List<Integer> batchCadDocumentIds,
+        List<Map<String, Object>> outputs) throws Exception {
         Map<String, Object> body = new LinkedHashMap<String, Object>();
         body.put("workspace_id", workspaceId);
         body.put("path", path == null ? "" : path);
@@ -133,6 +163,7 @@ public class NexusApiClient {
         body.put("target_commit_id", targetCommitId == null ? "" : targetCommitId);
         body.put("duplicate_action", duplicateAction == null ? "error" : duplicateAction);
         body.put("batch_cad_document_ids", batchCadDocumentIds);
+        if (outputs != null) body.put("generated_outputs", outputs);
         return request("POST", "/cad/" + cadId + "/checkin", body);
     }
 
