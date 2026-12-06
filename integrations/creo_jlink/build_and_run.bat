@@ -1,5 +1,5 @@
 @echo off
-setlocal
+setlocal DisableDelayedExpansion
 
 call "%~dp0compile.bat"
 if errorlevel 1 (

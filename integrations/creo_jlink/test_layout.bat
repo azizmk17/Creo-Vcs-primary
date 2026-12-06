@@ -1,8 +1,10 @@
 @echo off
-setlocal
-set "JDK_HOME=C:\Program Files\Java\jdk1.7.0_80"
+setlocal DisableDelayedExpansion
+call "%~dp0load_paths.bat"
+if errorlevel 1 exit /b 1
+set "JDK_HOME=%NEXUS_JAVA_HOME%"
 set "ROOT=%~dp0"
-set "OUTPUT=%ROOT%classes"
+set "OUTPUT=%NEXUS_JLINK_CLASSES%"
 if not exist "%JDK_HOME%\bin\javac.exe" (
     echo ERROR: Java 7 javac.exe was not found at %JDK_HOME%\bin\javac.exe
     exit /b 1

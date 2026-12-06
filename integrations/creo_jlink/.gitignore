@@ -1,4 +1,5 @@
 classes/
+/creotk.dat
 dist/
 test-classes/
 std.out

@@ -2970,6 +2970,7 @@ class BomService(BaseService):
                     d["checkout_origin"] = str(
                         getattr(lock, "checkout_origin", "ITEM") or "ITEM"
                     ).upper()
+                d["has_checked_out_cad"] = bool(self.checked_out_cad_for_item(int(part_id)))
         except Exception:
             pass
         try:
@@ -3160,6 +3161,10 @@ class BomService(BaseService):
         except Exception:
             lock_owners = {}
         try:
+            checked_out_cad_items = self.pdm_service.repo.items_with_checked_out_cad(item_ids.intersection(lock_owners))
+        except Exception:
+            checked_out_cad_items = None
+        try:
             category_map = self.bom_repo.get_categories_for_boms(item_ids)
         except Exception:
             category_map = {}
@@ -3188,6 +3193,8 @@ class BomService(BaseService):
             lock_owner = lock_owners.get(item_id)
             row["locked"] = bool(lock_owner)
             row["locked_by_username"] = lock_owner
+            if checked_out_cad_items is not None:
+                row["has_checked_out_cad"] = item_id in checked_out_cad_items
             row["category_names"] = list(category_map.get(item_id, []))
             row["variant_names"] = list(variant_map.get(item_id, []))
             row["drw_revision"] = drw_revision_map.get(item_id, "")

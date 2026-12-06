@@ -15,6 +15,7 @@ datas += [
     (str(ROOT / 'modern_theme.qss'), '.'),
     (str(ROOT / 'integrations/creo_jlink/async/NexusStructureScan.java'), 'integrations/creo_jlink/async'),
     (str(ROOT / 'integrations/creo_jlink/src/MiniJson.java'), 'integrations/creo_jlink/src'),
+    (str(ROOT / 'integrations/creo_jlink/machine-paths.conf'), 'integrations/creo_jlink'),
 ]
 hidden += ['main3', 'config', 'utils', 'nexus_release_trust', 'tools.frozen_build.smoke',
            'tools.frozen_build.setup_smoke',

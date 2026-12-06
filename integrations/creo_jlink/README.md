@@ -175,10 +175,14 @@ remains available as a fallback during setup.
   from the unique PRT/ASM models those drawings reference. It previews filenames
   generated from drawing and model parameters, missing parameters, duplicate names, and existing
   files before exporting. Existing local files are never overwritten. PDFs include
-  all sheets. A PDF window is opened only when needed and closed after that export;
+  all sheets, use monochrome color, and stroke all fonts. A PDF window is opened only when needed and closed after that export;
   already-open model windows are kept open.
 
-  The default name patterns are `{NUMERO_ARTICLE}-{INDEX_AES}-{NOM}` for PDFs and
+  **Export Settings** in the Nexus PDM menu (also inside Export Deliverables)
+  controls filenames and the revision parameter. **Keep original CAD filenames**
+  is enabled by default: `drawing.drw.3` exports as `drawing.pdf` and `part.prt.7`
+  as `part.step`, with case preserved. Disable that option to use custom naming
+  rules. The initial custom patterns are `{NUMERO_ARTICLE}-{INDEX_AES}-{NOM}` for PDFs and
   `{NUMERO_ARTICLE}-{INDEX_AES}` for STEP files; the matching extension is added
   automatically. Use `{MODEL.PARAMETER_NAME}` for a model parameter or
   `{DRAWING.PARAMETER_NAME}` for a drawing parameter. `{PARAMETER_NAME}` uses the
@@ -200,6 +204,11 @@ remains available as a fallback during setup.
   also saved when an export starts. The last folder, patterns, and export choices
   are saved per Windows user under
   `%LOCALAPPDATA%\CreoVCS\jlink\deliverables.properties`.
+  The revision parameter is selected from loaded Creo parameters or entered by
+  name. PDF revision comes from the drawing; STEP revision comes from the exported
+  model. A blank or missing parameter leaves the file revision blank. Revision is
+  attached as metadata, not appended to the filename. Creo-generated outputs retain
+  their exported names through staging and approval instead of legacy Item naming.
 
   Export Deliverables writes only to the selected folder and works before connecting
   to Nexus. It does not add exports to Nexus managed files or contact the Nexus bridge.
@@ -277,12 +286,21 @@ CAD Document identity.
 The unified edit, dependency, checkout, and check-in conflict rules are in
 [CONFLICTS.md](CONFLICTS.md).
 
-## Installed paths
+## Machine paths
 
-- JDK: `C:\Program Files\Java\jdk1.7.0_80`
-- Runtime: `C:\Program Files\Java\jre7`
-- J-Link API: `C:\Program Files\PTC\Creo 3.0\M020\Common Files\text\java\pfc.jar`
-- Creo launcher: `C:\Program Files\PTC\Creo 3.0\M020\Parametric\bin\parametric.bat`
+Edit [machine-paths.conf](machine-paths.conf) when installing on another machine.
+Use full Windows paths without quotes or spaces around the equals sign.
+
+- `NEXUS_JAVA_HOME` is the Java 7 JDK used for compilation.
+- `NEXUS_JAVA_RUNTIME_HOME` is the Java installation used to launch J-Link.
+  Leave it blank to use the JDK's Java executable.
+- `NEXUS_CREO_ROOT` is the Creo datecode directory containing `Common Files`
+  and `Parametric`. The scripts derive the J-Link library and launcher paths from it.
+- `NEXUS_BALLOON_SYMBOL` is the default symbol path in the Ballooning window.
+
+The asynchronous scanner reads the same settings. Set the Windows environment
+variable `NEXUS_JLINK_CONFIG` to a full config file path to share one file between a
+packaged Nexus installation and a separate J-Link checkout.
 
 No Creo Object TOOLKIT Java installation or license is used.
 
@@ -310,22 +328,16 @@ the Java build.
 
 ## Moving this directory
 
-`protk.dat` contains absolute paths because that is the most reliable registration
-method for this Creo release. If the repository moves, update these two entries:
-
-```text
-java_app_classpath  <new-directory>\classes
-text_dir            <new-directory>\text
-```
-
-Update the Java and Creo paths in `compile.bat`, `run_creo.bat`, and `config.pro`
-only if those products are installed elsewhere.
+`run_creo.bat` generates `creotk.dat` from `protk.dat.in` with absolute paths
+for the current checkout. It also sets Creo's Java executable for that launch.
+Moving the checkout requires no path edits when Creo, Java, and the balloon
+symbol are still in their configured locations.
 
 ## Troubleshooting
 
 - **Application is not registered:** start Creo with `run_creo.bat`; do not attach
   to an already running Creo process.
-- **Startup failed:** run `compile.bat`, verify `protk.dat` paths, and inspect
+- **Startup failed:** run `compile.bat`, verify `machine-paths.conf`, and inspect
   `std.out` plus the newest `trail.txt.*` in this directory.
 - **Nexus bridge is not running:** keep Nexus open, sign in, and wait until its main
   product window is visible.

@@ -60,12 +60,23 @@ class ApprovalJournalService:
         return dict(row) if row else None
 
     def begin(self, project_id, commit_id, snapshot_sha256, approver_id,
-              message, merge_id=None):
+              message, merge_id=None, *, require_validated=False):
         """Create one approval identity, or return its existing retry record."""
         approval_id = uuid.uuid4().hex
         stable_merge_id = merge_id or f"merge_{uuid.uuid4().hex[:12]}"
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if require_validated:
+                statuses = {row[0] for row in conn.execute("""
+                    SELECT DISTINCT status FROM commits WHERE project_id=? AND commit_id=?
+                """, (int(project_id), str(commit_id)))}
+                if statuses != {"Validated"}:
+                    raise ValueError("The submission changed or was returned before Master approval started.")
+                review = conn.execute("""
+                    SELECT validated_snapshot_sha256 FROM cad_review_rounds WHERE project_id=? AND commit_id=?
+                """, (int(project_id), str(commit_id))).fetchone()
+                if review and review[0] != str(snapshot_sha256):
+                    raise ValueError("Master can publish only the snapshot approved by the validator.")
             row = conn.execute("""
                 SELECT * FROM cad_submission_approvals
                 WHERE project_id=? AND commit_id=? AND snapshot_sha256=?

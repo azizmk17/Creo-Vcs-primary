@@ -30,6 +30,20 @@ def _files_fingerprint(files):
     return hashlib.sha256(_canonical(stable).encode("utf-8")).hexdigest()
 
 
+def _engineering_outputs_fingerprint(commit_dir):
+    manifest_path = os.path.join(commit_dir, "_engineering_attachments", "manifest.json")
+    if not os.path.isfile(manifest_path):
+        return ""
+    with open(long_path(manifest_path), "rb") as handle:
+        raw = handle.read()
+    for item in json.loads(raw).get("attachments") or []:
+        path = os.path.realpath(os.path.join(commit_dir, item["stored_rel_path"]))
+        if (os.path.commonpath((commit_dir, path)) != commit_dir
+                or not os.path.isfile(path) or _digest(path) != item.get("sha256")):
+            raise ValueError("A submitted engineering output is missing or has changed: " + item["filename"])
+    return hashlib.sha256(raw).hexdigest()
+
+
 class CommitSnapshotService:
     def __init__(self, db_name):
         self.db_name = db_name
@@ -37,6 +51,7 @@ class CommitSnapshotService:
     @contextmanager
     def _connection(self):
         conn = sqlite3.connect(self.db_name)
+        conn.row_factory = sqlite3.Row
         try:
             with conn:
                 yield conn
@@ -83,9 +98,8 @@ class CommitSnapshotService:
         """Copy every currently pending file into content-addressed immutable storage."""
         root = os.path.realpath(long_path(str(commits_root)))
         with self._connection() as conn:
-            conn.row_factory = sqlite3.Row
             rows = conn.execute("""
-                SELECT c.filename,c.cad_document_id,c.status,c.title,u.username
+                SELECT c.id,c.filename,c.cad_document_id,c.status,c.title,u.username
                 FROM commits c LEFT JOIN users u ON u.id=c.designer
                 WHERE c.project_id=? AND c.commit_id=? ORDER BY c.id
             """, (int(project_id), str(commit_id))).fetchall()
@@ -185,7 +199,18 @@ class CommitSnapshotService:
                 "commit_id": str(commit_id),
                 "files": sorted(files_by_name.values(), key=lambda item: item["filename"].casefold()),
             }
+            staged_dir = os.path.realpath(os.path.join(
+                root, str(rows[0]["username"] or ""), f"{rows[0]['title'] or ''}_{commit_id}",
+            ))
+            manifest["engineering_outputs_sha256"] = _engineering_outputs_fingerprint(staged_dir)
+            manifest["staged_dir"] = os.path.relpath(staged_dir, root)
             conn.execute("BEGIN IMMEDIATE")
+            current_rows = conn.execute("""
+                SELECT id,status FROM commits WHERE project_id=? AND commit_id=? ORDER BY id
+            """, (int(project_id), str(commit_id))).fetchall()
+            if ([row["id"] for row in current_rows] != [row["id"] for row in rows]
+                    or any(row["status"] != "Pending" for row in current_rows)):
+                raise ValueError("The Pending submission changed before its snapshot could be sealed.")
             latest = conn.execute("""
                 SELECT manifest_json FROM cad_commit_snapshots
                 WHERE project_id=? AND commit_id=? ORDER BY generation DESC LIMIT 1
@@ -203,8 +228,12 @@ class CommitSnapshotService:
     def record_pending_structure(self, project_id, commit_id, created_by):
         """Seal the exact accumulated Creo relationship payload into a new generation."""
         with self._connection() as conn:
-            conn.row_factory = sqlite3.Row
             conn.execute("BEGIN IMMEDIATE")
+            statuses = {row[0] for row in conn.execute("""
+                SELECT DISTINCT status FROM commits WHERE project_id=? AND commit_id=?
+            """, (int(project_id), str(commit_id)))}
+            if statuses != {"Pending"}:
+                raise ValueError("Only a Pending submission can receive updated Creo relationships.")
             row = conn.execute("""
                 SELECT payload_json,required_cad_document_ids_json
                 FROM cad_pending_structure_changes
@@ -233,11 +262,13 @@ class CommitSnapshotService:
                 conn, project_id, commit_id, generation, manifest, created_by
             )
 
-    def verify_pending_snapshot(self, commits_root, project_id, commit_id, commit_rows):
+    def verify_pending_snapshot(
+        self, commits_root, project_id, commit_id, commit_rows, *,
+        check_current=True, include_structure=False,
+    ):
         """Return immutable file paths after verifying manifest, rows, blobs, and baselines."""
         root = os.path.realpath(long_path(str(commits_root)))
         with self._connection() as conn:
-            conn.row_factory = sqlite3.Row
             row = conn.execute("""
                 SELECT manifest_json,manifest_sha256 FROM cad_commit_snapshots
                 WHERE project_id=? AND commit_id=? ORDER BY generation DESC LIMIT 1
@@ -253,6 +284,11 @@ class CommitSnapshotService:
             manifest = json.loads(encoded)
             if int(manifest.get("project_id") or 0) != int(project_id) or str(manifest.get("commit_id") or "") != str(commit_id):
                 raise ValueError("The submission snapshot belongs to a different project or commit.")
+            if check_current and "engineering_outputs_sha256" in manifest:
+                staged_dir = os.path.realpath(os.path.join(root, manifest["staged_dir"]))
+                if (os.path.commonpath((root, staged_dir)) != root
+                        or _engineering_outputs_fingerprint(staged_dir) != manifest["engineering_outputs_sha256"]):
+                    raise ValueError("Engineering outputs changed after the submission was staged.")
             expected = {}
             for item in manifest.get("files") or []:
                 name = os.path.basename(str(item.get("filename") or ""))
@@ -283,7 +319,7 @@ class CommitSnapshotService:
                 if os.path.getsize(path) != int(item.get("size_bytes") or -1) or _digest(path) != str(item.get("sha256") or ""):
                     raise ValueError("A frozen file changed after submission: " + item["filename"])
                 cad_id = item.get("cad_document_id")
-                if cad_id is not None:
+                if check_current and cad_id is not None:
                     has_cad_iterations = conn.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cad_document_iterations'"
                     ).fetchone() is not None
@@ -310,6 +346,10 @@ class CommitSnapshotService:
                 result[key] = {"path": relative, "sha256": str(item.get("sha256") or "")}
 
             result["_snapshot_sha256"] = digest
+            if include_structure:
+                result["_structure"] = (manifest.get("structure") or {}).get("payload") or {}
+            if not check_current:
+                return result
 
             pending_structure = conn.execute("""
                 SELECT payload_json,required_cad_document_ids_json

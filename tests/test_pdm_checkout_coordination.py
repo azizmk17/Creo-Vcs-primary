@@ -177,6 +177,19 @@ class PdmCheckoutCoordinationTests(unittest.TestCase):
             self.repo.get_cad_document(int(self.owner_cad["id"]))["checked_out_by"]
         )
 
+    def test_tree_checkout_scope_tracks_cad_even_when_item_lock_stays_explicit(self):
+        self.service.checkout_item(1)
+        self.assertEqual(set(), self.repo.items_with_checked_out_cad([1, 2]))
+
+        drawing_id = self._related_drawing()
+        self.repo.checkout_cad_document(drawing_id, 1)
+        self.assertEqual({1}, self.repo.items_with_checked_out_cad([1, 2]))
+        self.assertEqual("ITEM", self.service.lock_repo.get_by_part(1).checkout_origin)
+
+        self.repo.undo_checkout_cad_document(drawing_id, 1)
+        self.assertEqual(set(), self.repo.items_with_checked_out_cad([1, 2]))
+        self.assertIsNotNone(self.service.lock_repo.get_by_part(1))
+
     def test_item_checkin_writes_share_supplied_transaction(self):
         self.service.checkout_item(1)
         with sqlite3.connect(self.db_path) as conn:

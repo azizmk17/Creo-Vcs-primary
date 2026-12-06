@@ -38,6 +38,14 @@ public class NexusSaveGuard extends DefaultUICommandBracketListener {
     }
 
     private void enforce(Model model) throws jxthrowable {
+        if (NexusJLink.isPendingReviewModel(model)) {
+            NexusDialogs.warningLater(
+                "Pending review copies are read-only. Use the Nexus checkout workspace to edit the CAD.",
+                "Nexus PDM"
+            );
+            XCancelProEAction.Throw();
+            return;
+        }
         if ("save".equals(action) && NexusJLink.isDelegatedSave(model)) return;
         if ("save".equals(action) && NexusJLink.masterModeAllowsLocalEdit(model)) return;
         String fileName = model.GetFileName();

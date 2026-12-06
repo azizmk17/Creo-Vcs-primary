@@ -2,7 +2,6 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 from core.services.commit_service import CommitService
@@ -70,6 +69,7 @@ class CreoOutputManifestTests(unittest.TestCase):
         merge._project_version_label = lambda _: "A"
         merge._copy_with_legacy_engineering_name = Mock()
         merge.part_file_service = Mock()
+        merge.managed_file_service = Mock()
         stored = {}
         def capture(**kwargs):
             stored.update(kwargs)

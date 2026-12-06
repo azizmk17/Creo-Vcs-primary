@@ -31,6 +31,7 @@ from core.repositories.lock_repository import LockRepository
 from core.repositories.permission_repository import PermissionRepository
 from core.repositories.signature_repository import SignatureRepository
 from core.integrations.creo_file_validation import is_native_creo_file
+from core.integrations.creo_pending_review import is_pending_review_path, materialize_pending_review
 from core.services.bom_service import BomService
 from core.services.cad_workspace_service import CadWorkspaceService
 from core.services.commit_service import CommitService
@@ -131,6 +132,13 @@ class CreoBridgeController:
             return self.workspace_checkouts(workspace_match.group(1))
         if method == "GET" and path == "/api/v1/cad":
             return self.project_cad_documents()
+        drawing_check = re.fullmatch(r"/api/v1/cad/(\d+)/drawing-check-reference", path)
+        if method == "GET" and drawing_check:
+            return self.drawing_check_reference(int(drawing_check.group(1)))
+        if method == "GET" and path == "/api/v1/commits/pending":
+            return self.pending_commits()
+        if method == "POST" and path in {"/api/v1/commits/pending/retrieve", "/api/v1/commits/pending/open"}:
+            return self.open_pending_commit(body)
         if method == "POST" and path == "/api/v1/checkin/plan":
             return self.checkin_plan(body)
         if method == "POST" and path == "/api/v1/checkin/output-targets":
@@ -949,6 +957,111 @@ class CreoBridgeController:
             )
         )
 
+    def drawing_check_reference(self, cad_document_id: int) -> dict:
+        user_id, project_id, _project, document = self._document(cad_document_id)
+        if str(document.get("category") or "").upper() != "DRAWING":
+            raise BridgeApiError(400, "drawing_required", "A managed drawing is required.")
+        item_ids = self._commit_service()._item_ids_for_cad_commit(document)
+        if len(item_ids) != 1:
+            reason = ("The drawing is linked to multiple Nexus Items." if item_ids
+                      else "The drawing has no linked Nexus Item.")
+            return {"values": {}, "reason": reason}
+        service = self._bom_service()
+        part = service.bom_repo.get_by_id(item_ids[0])
+        if part is None or int(part.project_id or 0) != project_id:
+            return {"values": {}, "reason": "The linked Item is unavailable in the active project."}
+        drawing_rev = service.part_file_repo.active_pdf_revisions_for_parts(item_ids).get(item_ids[0])
+        owner_id = self._drawing_model_id(document)
+        owner = self._pdm_service().repo.get_cad_document(owner_id) if owner_id else None
+        bound_model = ""
+        if owner and int(owner.get("project_id") or 0) == project_id:
+            bound_model = str(owner.get("file_name") or "")
+        fields = {
+            "ITEM_NAME": part.name,
+            "ITEM_NUMBER": part.part_number,
+            "DRAWING_NUMBER": part.drawing_number,
+            "AES_NUMBER": part.aes_number,
+            "CAD_REV": part.cad_revision,
+            "DRW_REV": drawing_rev,
+            "ITEM_REV": part.revision,
+            "MATERIAL": part.material,
+            "WEIGHT": part.weight,
+            "ITEM_TYPE": part.item_type,
+            "ITEM_VIEW": part.item_view,
+            "DEFAULT_UNIT": part.default_unit,
+            "PROCUREMENT_SOURCE": part.procurement_source,
+            "ASSEMBLY_MODE": part.assembly_mode,
+            "CLASSIFICATION": part.classification,
+            "LIFECYCLE_STATE": part.lifecycle_state,
+            "STATUS": part.status,
+            "NOTES": part.notes,
+        }
+        return {
+            "user_id": user_id,
+            "project_id": project_id,
+            "item_id": part.id,
+            "item_name": str(part.name or part.part_number or ""),
+            "bound_model": bound_model,
+            "values": {key: "" if value is None else str(value) for key, value in fields.items()},
+        }
+
+    def pending_commits(self) -> dict:
+        user_id, project_id, _project = self._require_project()
+        repository = self._commit_service().commit_repository
+        groups = {}
+        for row in repository.get_by_status("Pending", project_id):
+            commit_id = str(row.commit_id or "")
+            if not commit_id:
+                continue
+            owner_id = int(row.designer or 0)
+            group = groups.setdefault(commit_id, {
+                "commit_id": commit_id,
+                "project_id": project_id,
+                "title": str(row.title or ""),
+                "message": str(row.message or ""),
+                "owner": str(row.username or ""),
+                "created": str(row.committed_at or ""),
+                "read_only": owner_id != user_id,
+                "files": [],
+            })
+            if row.filename and row.filename not in group["files"]:
+                group["files"].append(row.filename)
+        return {"commits": sorted(groups.values(), key=lambda row: row["created"], reverse=True)}
+
+    def open_pending_commit(self, body: dict) -> dict:
+        with self._operation_lock:
+            user_id, project_id, project = self._require_project()
+            requested_project_id = body.get("project_id")
+            matches_project = (
+                type(requested_project_id) in (int, float) and requested_project_id == project_id
+            ) or (
+                isinstance(requested_project_id, str) and requested_project_id.strip() == str(project_id)
+            )
+            if not matches_project:
+                raise BridgeApiError(409, "project_changed", "The active project changed. Reopen Pending Commits.")
+            _workspace_service, workspace = self._workspace(body.get("workspace_id"))
+            commit_id = str(body.get("commit_id") or "").strip()
+            files = body.get("files")
+            if not isinstance(files, list) or not files or any(not isinstance(name, str) for name in files):
+                raise BridgeApiError(400, "files_required", "Select one or more submitted CAD files.")
+            service = self._commit_service()
+            rows = service.commit_repository.get_rows_by_commit_id(commit_id, project_id)
+            if not rows or any(row.get("status") != "Pending" for row in rows):
+                raise BridgeApiError(409, "commit_changed", "This submission is no longer Pending. Reopen the list.")
+            working = str(project.get("working_directory") or "").strip()
+            if not working or not Path(working).is_dir():
+                raise BridgeApiError(409, "project_directory_required", "The active project's Master directory is unavailable.")
+            package = materialize_pending_review(
+                working, project_id, commit_id, rows, files,
+                service.snapshot_service, self._pdm_service().repo, service.commit_repository.db_name,
+                workspace_path=workspace["path"],
+            )
+            return {
+                **package, "commit_id": commit_id,
+                "owner": str(rows[0].get("designer_name") or ""),
+                "read_only": int(rows[0].get("designer") or 0) != user_id,
+            }
+
     def _cad_dependency_ids(self, root_cad_document_id: int) -> list[int]:
         """Return each recursive managed assembly member once, parent first."""
         repo = self._pdm_service().repo
@@ -1391,6 +1504,8 @@ class CreoBridgeController:
         if not candidates or not candidates[0].is_file():
             raise BridgeApiError(404, "source_not_found", "No saved Creo file was found for check-in.")
         candidate = candidates[0]
+        if is_pending_review_path(candidate):
+            raise BridgeApiError(409, "review_copy", "Pending review copies cannot be checked in. Use the CAD checkout file.")
         expected = workspace_service.logical_name(document.get("file_name") or "").casefold()
         if workspace_service.logical_name(candidate.name).casefold() != expected:
             raise BridgeApiError(
@@ -1716,6 +1831,10 @@ class CreoBridgeController:
             raise BridgeApiError(400, "invalid_sources", "Supply at most 500 session source paths.")
         for raw in [*paths, *available_paths]:
             source = Path(str(raw)).expanduser().resolve()
+            if is_pending_review_path(source):
+                if raw in paths:
+                    raise BridgeApiError(409, "review_copy", "Pending review copies cannot be checked in. Use the checkout workspace.")
+                continue
             logical = CadWorkspaceService.logical_name(source.name).casefold()
             previous = available.get(logical)
             if previous is not None and previous != source:
@@ -2034,6 +2153,7 @@ class CreoBridgeController:
                     target_commit_id=target_commit_id or None,
                     duplicate_action=duplicate_action,
                     engineering_attachments=attachments,
+                    review_batch_cad_ids=body.get("batch_cad_document_ids") or (),
                 )
             except ValueError as exc:
                 message = str(exc)
@@ -2140,6 +2260,9 @@ class CreoBridgeController:
                 ))
         return {
             "pending_commits": commit_service.pending_commit_choices(int(user_id)),
+            "review_rework": commit_service.commit_repository.review_rework_for_files(
+                project_id, user_id, cad_document_ids=requested_ids,
+            ) or {},
             "conflicts": conflicts,
             "pdm_conflicts": pdm_conflicts,
             "event": {

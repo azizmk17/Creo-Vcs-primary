@@ -31,6 +31,7 @@ from config import DB_NAME
 from core.services.diag_service import DiagService
 from core.working_directory_inventory import WorkingDirectoryInventory
 from core.services.project_service import ProjectService
+from core.services.export_naming import is_project_revision
 from core.services.part_file_service import PartFileService
 from core.services.master_work_service import (
     MasterWorkService, deliverable_provenance, native_work_state, master_commit_for_part,
@@ -128,6 +129,7 @@ class BomTreeWidget(QTreeWidget):
         self._branch_spinner_timer.setInterval(45)
         self._branch_spinner_timer.timeout.connect(self._advance_branch_spinners)
         self._context_menu_selection = []
+        self.project_revision_highlight = ""
 
     def setItemLoading(self, item: QTreeWidgetItem, loading: bool) -> None:
         if item is None:
@@ -366,6 +368,7 @@ class InlineSpinner(QWidget):
 
 # Role storing the optional "In Work" / "In Work (user)" suffix (painted beside name in column 0).
 BOM_TREE_INWORK_ROLE = Qt.UserRole + 33
+BOM_TREE_CHECKOUT_SCOPE_ROLE = Qt.UserRole + 34
 BOM_TREE_IS_ASSEMBLY_ROLE = Qt.UserRole + 35
 # Value: dict with "pdf" / "step" -> tuple (kind: str, tooltip: str); kind in ok|outdated|missing|na
 BOM_TREE_FILES_ROLE = Qt.UserRole + 36
@@ -390,6 +393,7 @@ BOM_TREE_FOLDER_SCOPE_ROLE = Qt.UserRole + 52
 BOM_TREE_VARIANT_ROLE = Qt.UserRole + 53
 BOM_TREE_PRODUCT_ROLE = Qt.UserRole + 54
 BOM_TREE_BRANCH_ROLE = Qt.UserRole + 55
+BOM_TREE_FILTER_MATCH_ROLE = Qt.UserRole + 56
 STRUCTURE_CURRENT_ITERATION_ROLE = Qt.UserRole + 60
 STRUCTURE_BOUND_ITERATION_ROLE = Qt.UserRole + 61
 STRUCTURE_LATEST_ITERATION_ROLE = Qt.UserRole + 62
@@ -589,17 +593,42 @@ BOM_COL_ITEM_STATUS = BOM_COL_EXTRA_START + next(
 BOM_COL_ACTIVE_BRANCH = BOM_COL_EXTRA_START + next(
     index for index, spec in enumerate(BOM_EXTRA_COLUMN_SPECS) if spec[0] == "active_branch"
 )
+BOM_COL_CAD_REVISION = BOM_COL_EXTRA_START + next(
+    index for index, spec in enumerate(BOM_EXTRA_COLUMN_SPECS) if spec[0] == "cad_revision"
+)
 BOM_TREE_COLUMN_COUNT = BOM_COL_EXTRA_START + len(BOM_EXTRA_COLUMN_SPECS)
+BOM_FILTER_COLUMNS = {
+    "row_number": (BOM_COL_ROW, "#"),
+    "name": (BOM_COL_NAME, "Item / Related CAD"),
+    "files": (BOM_COL_FILES, "Files"),
+    "number": (BOM_COL_AES, "Number / Association"),
+    "object": (BOM_COL_TYPE, "Object"),
+    "version": (BOM_COL_REV, "Rev/Iter"),
+    "development_state": (BOM_COL_STATUS, "Development State"),
+    "integrity": (BOM_COL_INTEGRITY, "Integrity"),
+    **{key: (BOM_COL_EXTRA_START + offset, label)
+       for offset, (key, label, *_rest) in enumerate(BOM_EXTRA_COLUMN_SPECS)},
+}
+
+
+def _matches_bom_column(key, value, query):
+    if key in ("cad_revision", "drw_revision", "row_number", "source_quantity",
+               "effective_quantity", "level", "usage_id", "current_revision_id",
+               "current_iteration_id", "represented_part_id", "released_by"):
+        return str(value).strip().casefold() in {
+            term.casefold() for term in split_bom_filter_terms(query)
+        }
+    return matches_bom_filter_text(value, query)
 
 # Inline "In Work" beside name (spec)
 _BOM_INWORK_COLOR = QColor("#BA7517")
+_BOM_ITEM_ONLY_INWORK_COLOR = QColor("#2563EB")
 _BOM_INWORK_GAP_PX = 6
 _BOM_TREE_SEL_BG = "#e8eefc"
 _BOM_TREE_ROW_TEXT = "#111827"
 _BOM_PRODUCT_ROW_BG = "#9F2D2D"
 _BOM_PRODUCT_ROW_BG_SELECTED = "#842424"
 _BOM_PRODUCT_ROW_FG = "#FFFFFF"
-_BOM_PRODUCT_ROW_MUTED_FG = "#FFE2C6"
 
 _FILE_BADGE_STYLES = {
     "previous": {"bg": "#FAEEDA", "fg": "#854F0B", "dot": "#BA7517", "dash": False},
@@ -826,12 +855,26 @@ def _is_product_tree_row(item: QTreeWidgetItem | None) -> bool:
         return False
 
 
-def _apply_product_row_option(opt: QStyleOptionViewItem, item: QTreeWidgetItem | None) -> bool:
-    if not _is_product_tree_row(item):
-        return False
+def _apply_bom_row_colors(opt: QStyleOptionViewItem, item: QTreeWidgetItem) -> tuple[bool, bool]:
+    """Return whether to paint the background directly and whether to use PRODUCT colors."""
+    project_version = getattr(item.treeWidget(), "project_revision_highlight", "")
+    matches = False
+    if project_version:
+        if item.data(0, PDM_OBJECT_KIND_ROLE) == PDM_OBJECT_CAD:
+            revision = (item.data(0, PDM_CAD_PAYLOAD_ROLE) or {}).get("revision")
+        else:
+            revision = item.text(BOM_COL_CAD_REVISION)
+        matches = is_project_revision(revision, project_version)
+    product = _is_product_tree_row(item)
+    if not (matches or product):
+        return False, False
     selected = bool(opt.state & QStyle.State_Selected)
-    bg = QColor(_BOM_PRODUCT_ROW_BG_SELECTED if selected else _BOM_PRODUCT_ROW_BG)
-    fg = QColor(_BOM_PRODUCT_ROW_FG)
+    if matches:
+        bg = QColor("#ffd76a" if selected else "#ffeb9e")
+        fg = QColor(_BOM_TREE_ROW_TEXT) if product else opt.palette.color(QPalette.Text)
+    else:
+        bg = QColor(_BOM_PRODUCT_ROW_BG_SELECTED if selected else _BOM_PRODUCT_ROW_BG)
+        fg = QColor(_BOM_PRODUCT_ROW_FG)
     opt.backgroundBrush = QBrush(bg)
     for group in (QPalette.Active, QPalette.Inactive, QPalette.Disabled):
         opt.palette.setColor(group, QPalette.Base, bg)
@@ -840,11 +883,11 @@ def _apply_product_row_option(opt: QStyleOptionViewItem, item: QTreeWidgetItem |
         opt.palette.setColor(group, QPalette.WindowText, fg)
         opt.palette.setColor(group, QPalette.Highlight, bg)
         opt.palette.setColor(group, QPalette.HighlightedText, fg)
-    return True
+    return True, product and not matches
 
 
 class _BomTreeProductRowDelegate(QStyledItemDelegate):
-    """Default cell painter with PRODUCT row color support."""
+    """Default cell painter for the BOM's custom row colors."""
 
     def __init__(self, tree: QTreeWidget, parent=None):
         super().__init__(parent)
@@ -856,8 +899,8 @@ class _BomTreeProductRowDelegate(QStyledItemDelegate):
             return super().paint(painter, option, index)
         opt = QStyleOptionViewItem(option)
         self.initStyleOption(opt, index)
-        is_product = _apply_product_row_option(opt, item)
-        if not is_product:
+        custom_background, is_product = _apply_bom_row_colors(opt, item)
+        if not custom_background:
             return super().paint(painter, opt, index)
 
         widget = opt.widget or self._tree
@@ -871,9 +914,10 @@ class _BomTreeProductRowDelegate(QStyledItemDelegate):
         if text_rect.width() <= 0:
             text_rect = opt.rect.adjusted(5, 0, -5, 0)
         font = QFont(opt.font)
-        font.setBold(True)
+        if is_product:
+            font.setBold(True)
         painter.setFont(font)
-        painter.setPen(QColor(_BOM_PRODUCT_ROW_FG))
+        painter.setPen(opt.palette.color(QPalette.Text))
         fm = QFontMetrics(font)
         text = fm.elidedText(str(opt.text or ""), opt.textElideMode, max(8, text_rect.width()))
         painter.drawText(text_rect, opt.displayAlignment or (Qt.AlignVCenter | Qt.AlignLeft), text)
@@ -898,7 +942,7 @@ class _BomTreeNameDelegate(QStyledItemDelegate):
 
         opt = QStyleOptionViewItem(option)
         self.initStyleOption(opt, index)
-        is_product_row = _apply_product_row_option(opt, item)
+        custom_background, is_product_row = _apply_bom_row_colors(opt, item)
         name = item.text(BOM_COL_NAME) or ""
         suffix = item.data(0, BOM_TREE_INWORK_ROLE) or ""
         issue_summary = item.data(0, BOM_TREE_ISSUE_ROLE) or {}
@@ -916,7 +960,7 @@ class _BomTreeNameDelegate(QStyledItemDelegate):
 
         opt.text = ""
         painter.save()
-        if is_product_row:
+        if custom_background:
             painter.fillRect(opt.rect, opt.backgroundBrush)
             icon_rect = style.subElementRect(QStyle.SE_ItemViewItemDecoration, opt, widget)
             if not opt.icon.isNull() and icon_rect.isValid():
@@ -938,8 +982,8 @@ class _BomTreeNameDelegate(QStyledItemDelegate):
         )
         name_font = QFont(opt.font)
         name_font.setPixelSize(11)
-        name_font.setBold(bool(is_asm or is_product_row or item.text(BOM_COL_ITEM_STATUS).strip().casefold() == "released"))
-        display_inwork = "In Work" if suffix else ""
+        name_font.setBold(bool(is_asm or _is_product_tree_row(item) or item.text(BOM_COL_ITEM_STATUS).strip().casefold() == "released"))
+        display_inwork = str(suffix)
         issue_badges = []
         if item.text(BOM_COL_ITEM_STATUS).strip().casefold() == "released":
             issue_badges.append(("RELEASED", QColor("#15803d")))
@@ -1018,7 +1062,8 @@ class _BomTreeNameDelegate(QStyledItemDelegate):
                 max(0, text_rect.right() - (text_rect.left() + name_w + _BOM_INWORK_GAP_PX)),
                 text_rect.height(),
             )
-            painter.setPen(QColor(_BOM_PRODUCT_ROW_MUTED_FG) if is_product_row else _BOM_INWORK_COLOR)
+            scope = item.data(0, BOM_TREE_CHECKOUT_SCOPE_ROLE) or {}
+            painter.setPen(_BOM_ITEM_ONLY_INWORK_COLOR if scope.get("item_only") else _BOM_INWORK_COLOR)
             painter.drawText(suf_rect, Qt.AlignVCenter | Qt.AlignLeft, suf_elided)
             name_w += _BOM_INWORK_GAP_PX + QFontMetrics(suf_font).horizontalAdvance(suf_elided)
         if issue_badges:
@@ -1044,7 +1089,7 @@ class _BomTreeNameDelegate(QStyledItemDelegate):
             return sh
         suf_font = QFont(option.font)
         suf_font.setPixelSize(10)
-        extra = _BOM_INWORK_GAP_PX + QFontMetrics(suf_font).horizontalAdvance("In Work")
+        extra = _BOM_INWORK_GAP_PX + QFontMetrics(suf_font).horizontalAdvance(str(suffix))
         return QSize(sh.width() + extra, max(sh.height(), 22, QFontMetrics(suf_font).height()))
 
 
@@ -1064,13 +1109,13 @@ class _BomTreeFilesDelegate(QStyledItemDelegate):
 
         opt = QStyleOptionViewItem(option)
         self.initStyleOption(opt, index)
-        _apply_product_row_option(opt, item)
+        custom_background, _ = _apply_bom_row_colors(opt, item)
         opt.text = ""
         opt.icon = QIcon()
         widget = opt.widget or self._tree
         style = widget.style()
         painter.save()
-        if _is_product_tree_row(item):
+        if custom_background:
             painter.fillRect(opt.rect, opt.backgroundBrush)
         else:
             style.drawControl(QStyle.CE_ItemViewItem, opt, painter, widget)
@@ -1156,12 +1201,12 @@ class _BomTreeBranchDelegate(QStyledItemDelegate):
             return super().paint(painter, option, index)
         opt = QStyleOptionViewItem(option)
         self.initStyleOption(opt, index)
-        product = _apply_product_row_option(opt, item)
+        custom_background, _ = _apply_bom_row_colors(opt, item)
         label = str(opt.text or "").strip()
         opt.text = ""
         widget = opt.widget or self._tree
         painter.save()
-        if product:
+        if custom_background:
             painter.fillRect(opt.rect, opt.backgroundBrush)
         else:
             widget.style().drawControl(QStyle.CE_ItemViewItem, opt, painter, widget)
@@ -1230,12 +1275,12 @@ class _BomTreeStatusDelegate(QStyledItemDelegate):
 
         opt = QStyleOptionViewItem(option)
         self.initStyleOption(opt, index)
-        is_product_row = _apply_product_row_option(opt, item)
+        custom_background, is_product_row = _apply_bom_row_colors(opt, item)
         opt.text = ""
         widget = opt.widget or self._tree
         style = widget.style()
         painter.save()
-        if is_product_row:
+        if custom_background:
             painter.fillRect(opt.rect, opt.backgroundBrush)
         else:
             style.drawControl(QStyle.CE_ItemViewItem, opt, painter, widget)
@@ -1310,12 +1355,12 @@ class _BomTreeIntegrityDelegate(QStyledItemDelegate):
 
         opt = QStyleOptionViewItem(option)
         self.initStyleOption(opt, index)
-        is_product_row = _apply_product_row_option(opt, item)
+        custom_background, is_product_row = _apply_bom_row_colors(opt, item)
         opt.text = ""
         widget = opt.widget or self._tree
         style = widget.style()
         painter.save()
-        if is_product_row:
+        if custom_background:
             painter.fillRect(opt.rect, opt.backgroundBrush)
         else:
             style.drawControl(QStyle.CE_ItemViewItem, opt, painter, widget)
@@ -2448,6 +2493,7 @@ class _ProjectStructureWorker(QObject):
                 project = ProjectService().get_project_by_id(self.project_id) or {}
             except Exception:
                 project = {}
+            project_version_label = str(project.get("version_label") or "").strip()
             working_dir = str(project.get("working_directory") or "")
             if working_dir:
                 from core.services.master_layout_migration import migrate_master_layout
@@ -2524,6 +2570,7 @@ class _ProjectStructureWorker(QObject):
                     "data": data, "documents": documents, "folders": folders,
                     "health": health, "variants": variants, "issue_summary": issue_summary,
                     "working_dir": working_dir,
+                    "project_version_label": project_version_label,
                     "active_branch_names": active_branch_names,
                     "active_branch_checkouts": active_branch_checkouts,
                     "associations_by_item": associations_by_item,
@@ -3412,6 +3459,7 @@ class BomPage(QWidget):
         self._issue_summary_cache = {}
         self._active_branch_names = {}
         self._active_branch_checkouts = {}
+        self._project_version_label = ""
 
         self.working_dir = None
         self.commits_dir = None
@@ -3525,6 +3573,7 @@ class BomPage(QWidget):
         self.missing_files = []
         self.missing_ids = set()
         self._missing_files_by_part = {}
+        self._diagnostic_parts_refreshed_during_scan = set()
         self._doc_indicator_cache = {}
 
         self._search_timer = QTimer(self)
@@ -4514,6 +4563,7 @@ class BomPage(QWidget):
     def _add_released_ebom_node(
         self, info: dict, parent_item: QTreeWidgetItem | None = None,
         associations_by_item: dict | None = None,
+        *, attach: bool = True,
     ) -> QTreeWidgetItem | None:
         payload = dict(info or {})
         if self._is_deleted_bom_payload(payload):
@@ -4530,9 +4580,11 @@ class BomPage(QWidget):
         # PDF/STEP and master-native status are resolved by the background
         # indicator worker after this row has been created.
         payload["_defer_indicators"] = True
+        payload["_skip_indicator_queue"] = not attach
         payload["_has_children"] = bool(payload.get("children") or payload.get("_children_deferred"))
         item = QTreeWidgetItem([""] * self._ebom_tree.columnCount())
         self._apply_tree_item_data(item, payload)
+        payload.pop("_skip_indicator_queue")
         item.setText(BOM_COL_AES, str(payload.get("part_number") or ""))
         item.setToolTip(
             BOM_COL_AES,
@@ -4577,11 +4629,12 @@ class BomPage(QWidget):
                 EBOM_COL_EFFECTIVE_QTY,
                 f"Promoted through {labels}; flattened quantities are multiplied.",
             )
-        if parent_item is None:
-            self._ebom_tree.addTopLevelItem(item)
-        else:
-            parent_item.addChild(item)
-        self._ensure_pdm_lazy_placeholder(item)
+        if attach:
+            if parent_item is None:
+                self._ebom_tree.addTopLevelItem(item)
+            else:
+                parent_item.addChild(item)
+            self._ensure_pdm_lazy_placeholder(item)
         return item
 
     @staticmethod
@@ -4646,6 +4699,14 @@ class BomPage(QWidget):
         try:
             self.working_dir = str(payload.get("working_dir") or "") or None
             self.commits_dir = os.path.join(self.working_dir, "commits") if self.working_dir else None
+            self._project_version_label = str(payload.get("project_version_label") or "").strip()
+            highlight_button = self.highlight_project_cad_revision_btn
+            highlight_button.setEnabled(bool(self._project_version_label))
+            highlight_button.setToolTip(
+                f"Highlight rows with CAD Rev {self._project_version_label}"
+                if self._project_version_label else "Project version is unavailable"
+            )
+            self._set_project_revision_highlight(highlight_button.isChecked())
             self._active_branch_names = dict(payload.get("active_branch_names") or {})
             self._active_branch_checkouts = dict(payload.get("active_branch_checkouts") or {})
             if mode == "cad":
@@ -8700,7 +8761,7 @@ class BomPage(QWidget):
         query = str(self.search_input.text() or "").strip()
         filters = self._bom_advanced_filters or self._default_bom_advanced_filters()
         advanced_active = not self._is_default_bom_advanced_filter(filters)
-        if query or advanced_active or str(filters.get("text") or "").strip():
+        if query or advanced_active or filters.get("text") or filters.get("column_filters"):
             return self._apply_ebom_db_flat_filter(query=query, filters=filters)
         show_parents = bool(filters.get("show_parent_matches", True))
         flat_results = bool(advanced_active) and (
@@ -8802,6 +8863,136 @@ class BomPage(QWidget):
             self._tree_stack.setCurrentWidget(tree)
         return visible_count
 
+    def _apply_ebom_column_filter(self, query: str, filters: dict) -> int:
+        """Filter complete Item occurrences without expanding the main tree."""
+        tree = self._ebom_filter_tree
+        if not self.session.project_id:
+            return 0
+        try:
+            roots = self.bom_service.get_released_ebom_project(self.session.project_id)["roots"]
+        except Exception as exc:
+            self.show_alert(f"Could not load BOM filters: {exc}", "error")
+            return 0
+
+        criteria = filters.get("column_filters") or {}
+        text_query = filters.get("text") or ""
+        whole_word = filters.get("text_match_mode") == "whole_word"
+        defaults = self._default_bom_advanced_filters()
+        other_filters = {
+            key: filters[key] for key in (
+                "work_state", "work_owner", "status", "type", "revision",
+                "categories", "structure", "pdf", "step", "integrity", "issues",
+            )
+            if key in filters and filters[key] != defaults[key]
+        }
+        document_filter = (
+            "files" in criteria or "pdf" in other_filters or "step" in other_filters
+        )
+        show_parents = filters.get("show_parent_matches", True) and not filters.get("remove_duplicates")
+        expand = filters.get("expand_matches", True)
+        seen_items = set()
+        row_number = 0
+
+        def make_result_item(info):
+            payload = dict(info, children=[], _children_deferred=bool(info.get("children")))
+            return self._add_released_ebom_node(payload, attach=False)
+
+        def select_rows(nodes, ancestry=()):
+            nonlocal row_number
+            selected = []
+            for raw in nodes:
+                row_number += 1
+                info = dict(raw, _tree_row_text=str(row_number))
+                part_id = int(info["bom_id"])
+                path = (*ancestry, part_id)
+                info["_tree_path"] = " > ".join(map(str, path))
+                version = info.get("version_label") or info.get("revision") or ""
+                values = {spec[0]: self._extra_bom_column_value(info, spec) for spec in BOM_EXTRA_COLUMN_SPECS}
+                values.update(
+                    row_number=str(row_number),
+                    name=self._windchill_item_label(info),
+                    number=str(info.get("part_number") or ""),
+                    object=str(info.get("type") or ""),
+                    version=version,
+                    active_branch=str((self._active_branch_names.get(part_id) or {}).get("name") or "Master"),
+                )
+                is_match = all(
+                    _matches_bom_column(key, values.get(key, ""), wanted)
+                    for key, wanted in criteria.items()
+                    if key not in ("files", "integrity", "development_state")
+                )
+                if is_match and (query or text_query):
+                    searchable = " ".join([*values.values(), *(info.get("category_names") or [])])
+                    is_match = (matches_bom_filter_text(searchable, query)
+                                and matches_bom_filter_text(searchable, text_query, whole_word=whole_word))
+                item = None
+                if is_match and (other_filters or criteria.keys() - values.keys()):
+                    # Read live badge values only for candidates that matched the Item metadata.
+                    item = make_result_item(info)
+                    if document_filter:
+                        issues = self._issues_for_part(part_id)
+                        summary = self._indicator_summary_for_part(part_id, issues)
+                        item.setData(BOM_COL_FILES, BOM_TREE_FILES_ROLE, _file_badges_payload(part_id, issues, summary))
+                    if "development_state" in criteria:
+                        self._apply_native_work_status(item, part_id)
+                    for key in ("files", "integrity", "development_state"):
+                        if key in criteria:
+                            column = BOM_FILTER_COLUMNS[key][0]
+                            if not _matches_bom_column(key, self._bom_filter_item_value(item, column), criteria[key]):
+                                is_match = False
+                                break
+                    if is_match and other_filters:
+                        is_match = self._bom_tree_item_matches_advanced_filter(item, other_filters)
+                if is_match and filters.get("remove_duplicates"):
+                    is_match = part_id not in seen_items
+                    seen_items.add(part_id)
+                children = select_rows(info.get("children") or [], path)
+                if show_parents:
+                    if is_match or children:
+                        selected.append((info, item, is_match, children))
+                else:
+                    if is_match:
+                        selected.append((info, item, True, []))
+                    selected.extend(children)
+            return selected
+
+        try:
+            rows = select_rows(roots)
+        except Exception as exc:
+            self.show_alert(f"Could not apply BOM filters: {exc}", "error")
+            return 0
+
+        associations = getattr(self, "_ebom_associations_by_item", {})
+
+        def add_rows(rows, parent=None):
+            count = 0
+            for info, item, is_match, children in rows:
+                part_id = int(info["bom_id"])
+                if item is None:
+                    item = make_result_item(info)
+                item.setData(0, BOM_TREE_FILTER_MATCH_ROLE, is_match)
+                item.setData(0, PDM_CHILDREN_PAYLOAD_ROLE, [])
+                item.setData(0, BOM_TREE_CHILDREN_LOADED_ROLE, True)
+                item.setData(0, PDM_EBOM_ASSOCIATIONS_ROLE, list(associations.get(part_id) or []))
+                if parent is None:
+                    tree.addTopLevelItem(item)
+                else:
+                    parent.addChild(item)
+                self._queue_indicator_refresh(item, part_id)
+                count += int(is_match) + add_rows(children, item)
+                item.setExpanded(bool(children and expand))
+            return count
+
+        tree.setUpdatesEnabled(False)
+        try:
+            tree.clear()
+            count = add_rows(rows)
+        finally:
+            tree.setUpdatesEnabled(True)
+        self._ebom_filter_flat_mode = True
+        self._tree_stack.setCurrentWidget(tree)
+        return count
+
     def _apply_ebom_db_flat_filter(self, query: str = "", filters: dict | None = None) -> int:
         """Show EBOM filter results from SQL without expanding the lazy tree.
 
@@ -8815,6 +9006,8 @@ class BomPage(QWidget):
         if result_tree is None or not self.session.project_id:
             return 0
         filters = filters or self._default_bom_advanced_filters()
+        if filters.get("column_filters") or filters.get("text"):
+            return self._apply_ebom_column_filter(query, filters)
         q = str(query or "").strip()
         where = ["b.project_id=?"]
         params = [int(self.session.project_id)]
@@ -8888,21 +9081,6 @@ class BomPage(QWidget):
                     ) + ")"
                 )
                 params.extend([like] * len(searchable_columns))
-        text = str(filters.get("text") or "").strip()
-        if text:
-            like = f"%{text.lower()}%"
-            text_columns = [
-                column for column in ("part_number", "aes_number", "name", "drawing_number")
-                if column in bom_columns
-            ]
-            if text_columns:
-                where.append(
-                    "(" + " OR ".join(
-                        f"lower(COALESCE(b.{column},'')) LIKE ?"
-                        for column in text_columns
-                    ) + ")"
-                )
-                params.extend([like] * len(text_columns))
         status = str(filters.get("status") or "All").strip()
         if status and status != "All":
             where.append(f"lower(COALESCE({bom_expr('status')}, ''))=?")
@@ -9016,6 +9194,7 @@ class BomPage(QWidget):
                    {bom_expr('filename')} AS filename,
                    {bom_expr('base_file_name')} AS base_file_name,
                    {bom_expr('base_drw_name')} AS base_drw_name,
+                   {bom_expr('cad_revision')} AS cad_revision,
                    {bom_expr('material')} AS material,
                    {bom_expr('weight')} AS weight,
                    {bom_expr('notes')} AS notes,
@@ -9125,6 +9304,7 @@ class BomPage(QWidget):
                                        {bom_expr('filename')} AS filename,
                                        {bom_expr('base_file_name')} AS base_file_name,
                                        {bom_expr('base_drw_name')} AS base_drw_name,
+                                       {bom_expr('cad_revision')} AS cad_revision,
                                        {bom_expr('material')} AS material,
                                        {bom_expr('weight')} AS weight,
                                        {bom_expr('notes')} AS notes,
@@ -9201,6 +9381,7 @@ class BomPage(QWidget):
                     "filename": row.get("filename") or row.get("base_file_name") or "",
                     "base_file_name": row.get("base_file_name") or "",
                     "base_drw_name": row.get("base_drw_name") or "",
+                    "cad_revision": row.get("cad_revision") or "",
                     "material": row.get("material") or "",
                     "weight": row.get("weight") or "",
                     "notes": row.get("notes") or "",
@@ -9295,6 +9476,7 @@ class BomPage(QWidget):
         if self._project_load_cancelled or self._diagnostics_started:
             return
         self._diagnostics_started = True
+        self._diagnostic_parts_refreshed_during_scan.clear()
         self._perf_diag_span = recorder.begin("ui.initial_diagnostics_ready")
         try:
             if self._diag_worker is not None:
@@ -9314,6 +9496,11 @@ class BomPage(QWidget):
     def _on_initial_diag_finished(self, missing_files: object, working_result: object) -> None:
         if self._project_load_cancelled:
             return
+        refreshed_rows = {
+            part_id: self._missing_files_by_part.get(part_id, [])
+            for part_id in self._diagnostic_parts_refreshed_during_scan
+        }
+        self._diagnostic_parts_refreshed_during_scan.clear()
         recorder.end(getattr(self, "_perf_diag_span", None))
         self._perf_diag_span = None
         self._diagnostic_status_label.setText("Project file check complete")
@@ -9340,6 +9527,18 @@ class BomPage(QWidget):
                     continue
             self._missing_files_by_part = dict(missing_by_part)
             self.missing_ids = ids
+
+        # A scan started before publication must not replace a newer per-Item result.
+        if refreshed_rows:
+            for part_id, rows in refreshed_rows.items():
+                if rows:
+                    self._missing_files_by_part[part_id] = rows
+                else:
+                    self._missing_files_by_part.pop(part_id, None)
+            self.missing_files = [
+                row for rows in self._missing_files_by_part.values() for row in rows
+            ]
+            self.missing_ids = set(self._missing_files_by_part)
 
         self._apply_project_diagnostics_alert(working_result)
         self._refresh_loaded_integrity_indicators()
@@ -10873,6 +11072,12 @@ class BomPage(QWidget):
         self.show_associated_cad_btn.setObjectName("neutral")
         self.show_associated_cad_btn.clicked.connect(self._toggle_selected_ebom_cad_associations)
         self.show_associated_cad_btn.setEnabled(False)
+        self.highlight_project_cad_revision_btn = QPushButton("Project Rev")
+        self.highlight_project_cad_revision_btn.setCheckable(True)
+        self.highlight_project_cad_revision_btn.setEnabled(bool(self._project_version_label))
+        self.highlight_project_cad_revision_btn.toggled.connect(
+            self._set_project_revision_highlight
+        )
         self.clear_pdm_scope_btn = QPushButton("Top Level")
         self.clear_pdm_scope_btn.setObjectName("neutral")
         self.clear_pdm_scope_btn.clicked.connect(self._clear_pdm_isolation)
@@ -10902,6 +11107,7 @@ class BomPage(QWidget):
             self.create_configuration_btn, self.manage_configurations_btn,
             self.register_cad_btn, self.add_cad_component_btn, self.delete_cad_btn,
             self.show_associated_cad_btn, self.clear_pdm_scope_btn,
+            self.highlight_project_cad_revision_btn,
         )
         for button in action_buttons:
             button.setFixedHeight(30)
@@ -10929,6 +11135,7 @@ class BomPage(QWidget):
             (self.delete_cad_btn, "Delete", QStyle.SP_TrashIcon, "Delete the selected CAD Document"),
             (self.show_associated_cad_btn, "Show CAD", QStyle.SP_FileDialogDetailedView, "Show or hide associated CAD under the selected Item"),
             (self.clear_pdm_scope_btn, "Top Level", QStyle.SP_ArrowUp, "Return the active BOM browser to the top level"),
+            (self.highlight_project_cad_revision_btn, "Project Rev", QStyle.SP_DialogYesButton, "Highlight rows whose CAD revision matches the active project version"),
         )
         for button, text_value, icon_type, tooltip in action_specs:
             button.setText(text_value)
@@ -11005,7 +11212,11 @@ class BomPage(QWidget):
         add_action_category("Lifecycle", (self.revision_actions_btn,))
         add_action_category("CAD", (self.register_cad_btn, self.add_cad_component_btn, self.delete_cad_btn))
         add_action_category("Tools", (self.compare_structure_btn, self.configuration_actions_btn))
-        add_action_category("Visual", (self.show_associated_cad_btn, self.clear_pdm_scope_btn))
+        add_action_category("Visual", (
+            self.show_associated_cad_btn,
+            self.highlight_project_cad_revision_btn,
+            self.clear_pdm_scope_btn,
+        ))
         action_layout.addStretch(1)
         action_ribbon.setStyleSheet(
             "QFrame#actionRibbon { background: #eef1f4; border: 1px solid #aeb9c5; border-radius: 0; }"
@@ -11014,6 +11225,7 @@ class BomPage(QWidget):
             "QPushButton[ribbonAction=\"true\"] { background: transparent; color: #1f3447; border: 1px solid transparent; "
             "border-radius: 0; font-size: 10px; padding: 2px 5px; }"
             "QPushButton[ribbonAction=\"true\"]:hover { background: #dce9f3; border-color: #8eafc8; }"
+            "QPushButton[ribbonAction=\"true\"]:checked { background: #ffeb9e; border-color: #c78e27; }"
             "QPushButton[ribbonAction=\"true\"]:pressed { background: #cbddea; border-color: #6f98b6; }"
             "QPushButton[ribbonAction=\"true\"]:disabled { color: #98a3ad; background: transparent; border-color: transparent; }"
         )
@@ -11142,10 +11354,11 @@ class BomPage(QWidget):
 
     def _sync_action_ribbon_menus(self) -> None:
         if len(self._tree_checkout_targets()) > 1:
+            can_checkout = self.perm.can("commit") or self.perm.can("manage_parts")
             for name in ("checkout_part_btn", "checkin_part_btn", "undo_checkout_btn"):
                 button = getattr(self, name, None)
                 if button is not None:
-                    button.setEnabled(self.perm.can("manage_parts"))
+                    button.setEnabled(can_checkout)
         for menu_button, bindings in getattr(self, "_action_ribbon_menu_bindings", []):
             has_enabled_action = False
             for action, target_button in bindings:
@@ -11181,26 +11394,164 @@ class BomPage(QWidget):
         targets = list(self._tree_checkout_targets() if targets is None else targets)
         if len(targets) < 2:
             return False
-        # Finish selected CAD before Item cleanup can close associated CAD locks.
-        targets.sort(key=lambda target: (target[0] != PDM_OBJECT_CAD) if action != "checkout"
-                     else (target[0] == PDM_OBJECT_CAD))
+
+        title = {"checkout": "Check Out", "checkin": "Check In", "undo": "Undo Checkout"}[action]
+        item_ids = [value for kind, value, _ in targets if kind != PDM_OBJECT_CAD]
+        cad_targets = [(value, payload) for kind, value, payload in targets if kind == PDM_OBJECT_CAD]
+        service = self.bom_service
+        try:
+            nexus = self._nexus_checkout_service() if item_ids else None
+            branches = nexus.active_branch_map(item_ids) if nexus else {}
+            checkout_choices = {value: {**payload, "id": value} for value, payload in cad_targets}
+            defaults = set(checkout_choices)
+            if action == "checkout":
+                for item_id in item_ids:
+                    if item_id in branches:
+                        continue  # Branch Items use their own checkout workflow.
+                    for row in service.list_item_cad_associations(item_id) or []:
+                        if row.get("id") is None or str(row.get("category") or "").upper() == "DRAWING":
+                            continue
+                        cad_id = int(row["id"])
+                        checkout_choices.setdefault(cad_id, row)
+                        if str(row.get("association_type") or "").upper() == "OWNER":
+                            defaults.add(cad_id)
+        except Exception as exc:
+            QMessageBox.warning(self, title, str(exc))
+            return True
+
+        checkout_reviewed = action == "checkout" and bool(checkout_choices) and bool(item_ids)
+        if checkout_reviewed:
+            selected_ids = self._select_checked_rows_dialog(
+                "Select CAD Documents for Check Out",
+                f"Check out {len(item_ids)} selected Item(s). Choose the CAD documents to reserve with them. "
+                "Leave all unchecked for Item-only checkout. Released objects must be revised first.",
+                list(checkout_choices.values()),
+                lambda row: row.get("file_name") or row.get("name") or str(row["id"]),
+                checked_ids=defaults or [-1],
+            )
+            if selected_ids is None:
+                return True
+            cad_targets = [(cad_id, checkout_choices[cad_id]) for cad_id in selected_ids]
+            targets = [(kind, value, payload) for kind, value, payload in targets if kind != PDM_OBJECT_CAD]
+            targets.extend((PDM_OBJECT_CAD, cad_id, payload) for cad_id, payload in cad_targets)
+
+        paths = {}
+        if action == "checkin" and cad_targets:
+            files, _ = QFileDialog.getOpenFileNames(
+                self, "Select CAD Files for Check In", str(getattr(self, "working_dir", "") or ""),
+                "Creo CAD (*.asm *.asm.* *.prt *.prt.* *.drw *.drw.*)",
+            )
+            if not files:
+                return True
+            for path in files:
+                name = re.sub(r"\.\d+$", "", os.path.basename(path)).casefold()
+                if name in paths:
+                    QMessageBox.warning(self, title, f"Select one saved copy of {name}.")
+                    return True
+                paths[name] = path
+            for cad_id, payload in cad_targets:
+                name = str(payload.get("file_name") or "").casefold()
+                if name not in paths:
+                    QMessageBox.warning(self, title, f"Select a saved file for {name or cad_id}.")
+                    return True
+
+        affected = f"{len(item_ids)} Item(s) and {len(cad_targets)} CAD Document(s)"
+        note = ""
+        if action == "checkin":
+            note, accepted = QInputDialog.getMultiLineText(
+                self, title, f"Check in {affected}. Enter one comment for the selection.\n"
+                "Item check-in also releases remaining related CAD checkouts.",
+            )
+            if not accepted:
+                return True
+            note = note.strip()
+            if not note:
+                QMessageBox.warning(self, title, "Enter a check-in comment.")
+                return True
+        elif not checkout_reviewed:
+            description = (
+                "Checks out selected Items and CAD Documents. Released objects must be revised first."
+                if action == "checkout" else
+                "Discards working changes. Undoing an Item also releases its related CAD checkouts. "
+                "Undoing a branch checkout restores the branch workspace for its owner."
+            )
+            if QMessageBox.question(self, title, f"{title} {affected}?\n\n{description}",
+                                    QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Yes:
+                return True
+
         errors = []
+        refreshed_items, refreshed_cad = set(item_ids), {value for value, _ in cad_targets}
+        failed_cad = set()
+        finished_cad = set()
+        finished_branches = set()
+        # CAD must finish before Item cleanup can release its reservations.
+        first_kind = PDM_OBJECT_ITEM if action == "checkout" else PDM_OBJECT_CAD
+        targets.sort(key=lambda target: target[0] != first_kind)
         for kind, value, payload in targets:
+            label = payload.get("file_name") if kind == PDM_OBJECT_CAD else f"Item {value}"
             try:
                 if kind == PDM_OBJECT_CAD:
+                    if value in finished_cad:
+                        continue
+                    document = service.pdm_service.repo.get_cad_document(value)
+                    if not document:
+                        raise ValueError("The CAD Document no longer exists.")
+                    owner = document.get("checked_out_by")
                     if action == "checkout":
-                        self._checkout_pdm_cad_document(value, payload)
+                        result = service.checkout_pdm_cad_document(value)
+                        finished_cad.update(result.get("related_drawing_checkout_ids") or [])
+                        refreshed_cad.update(finished_cad)
+                        refreshed_items.update(result.get("associated_item_ids") or [])
                     elif action == "checkin":
-                        self._checkin_pdm_cad_document(value, payload)
+                        name = str(document.get("file_name") or "").casefold()
+                        service.checkin_pdm_cad_document(value, paths[name], note, as_user_id=owner)
                     else:
-                        self._undo_pdm_cad_checkout(value)
+                        result = service.undo_checkout_pdm_cad_document(value, "Undone from Nexus tree", as_user_id=owner)
+                        finished_cad.update(result.get("related_drawing_checkout_ids") or [])
+                    if action != "checkout":
+                        refreshed_items.update(service.pdm_service.checkout_target_item_ids(value))
+                        refreshed_cad.update(row["id"] for row in service.pdm_service.repo.list_related_drawings(value))
+                    continue
+
+                if value in finished_branches:
+                    continue
+                branch = branches.get(value)
+                if branch:
+                    branch_id = branch["branch_id"]
+                    if action == "checkout":
+                        nexus.checkout_branch_item(value, branch_id)
+                        continue
+                    branch_checkout = nexus.branch_checkout_for_item(value, branch_id=branch_id)
+                    if branch_checkout:
+                        result = (nexus.checkin_branch_item(value, branch_id, note) if action == "checkin"
+                                  else nexus.undo_branch_checkout(value, branch_id))
+                        finished_branches.update(result.get("item_ids") or [value])
+                        refreshed_items.update(finished_branches)
+                        continue
+
+                if action == "checkout":
+                    service.checkout_item(value)
+                    continue
+
+                related_cad = {int(row["id"]) for row in service.checked_out_cad_for_item(value)}
+                if related_cad & failed_cad:
+                    raise ValueError("A selected related CAD operation failed. The Item checkout was kept.")
+                refreshed_cad.update(related_cad)
+                if action == "checkin":
+                    result = service.checkin_item_data(value, note)
+                    refreshed_cad.update(result.get("released_cad_ids") or [])
                 else:
-                    {"checkout": self.checkout_part, "checkin": self.checkin_part,
-                     "undo": self.undo_checkout}[action](value)
+                    details = service.get_part_details(value) or {}
+                    service.undo_item_checkout(value, as_user_id=details.get("locked_by_user_id"))
             except Exception as exc:
-                errors.append(str(exc))
+                if kind == PDM_OBJECT_CAD:
+                    failed_cad.add(value)
+                errors.append(f"{label or value}: {exc}")
+
+        self._refresh_pdm_context_rows(item_ids=sorted(refreshed_items), cad_ids=sorted(refreshed_cad),
+                                       refresh_cad_branches=bool(refreshed_cad))
         if errors:
-            QMessageBox.warning(self, "Selected Objects", "\n".join(errors))
+            QMessageBox.warning(self, title, "Some selected objects could not be processed:\n\n" + "\n".join(errors))
         return True
 
     def _pdm_mode_for_tree(self, tree: QTreeWidget | None) -> str | None:
@@ -12442,7 +12793,6 @@ class BomPage(QWidget):
 
     def _sync_visual_action_states(self) -> None:
         try:
-            self._sync_action_ribbon_menus()
             mode = str(getattr(self, "_bom_mode", "cad"))
             scoped = bool(self._pdm_scope_path_for_mode(mode))
             if hasattr(self, "clear_pdm_scope_btn"):
@@ -12490,6 +12840,12 @@ class BomPage(QWidget):
                 )
         except Exception:
             pass
+        finally:
+            # Apply the batch state last, after single-row detail state changes.
+            try:
+                self._sync_action_ribbon_menus()
+            except (RuntimeError, AttributeError):
+                pass  # A tree may be rebuilding or closing during the signal.
 
     # -------------------------
     # Context menu / tree actions
@@ -15289,7 +15645,7 @@ class BomPage(QWidget):
             if len(checkout_targets) > 1:
                 for action in (checkout_action, checkin_action, undo_action):
                     action.setText(action.text() + f" — Selected ({len(checkout_targets)})")
-                    action.setEnabled(can_manage)
+                    action.setEnabled(self.perm.can("commit") or can_manage)
             lifecycle_menu = menu.addMenu("CAD Lifecycle")
             revise_action = lifecycle_menu.addAction("Create New CAD Revision")
             revise_action.setEnabled(can_manage and not checked_out)
@@ -15607,7 +15963,7 @@ class BomPage(QWidget):
         if len(checkout_targets) > 1:
             for action in (checkout_action, checkin_action, undo_action):
                 action.setText(action.text() + f" — Selected ({len(checkout_targets)})")
-                action.setEnabled(can_manage)
+                action.setEnabled(self.perm.can("commit") or can_manage)
         menu.addSeparator()
         cad_menu = menu.addMenu("Associated CAD Documents")
         associate_action = cad_menu.addAction("Associate Existing CAD...")
@@ -16018,6 +16374,7 @@ class BomPage(QWidget):
         return {
             "text": "",
             "text_match_mode": "normal",
+            "column_filters": {},
             "work_state": "Any",
             "work_owner": "All",
             "status": "All",
@@ -16064,6 +16421,12 @@ class BomPage(QWidget):
         if not normalized["categories"] and legacy_category not in ("", "All"):
             normalized["categories"] = [legacy_category]
         normalized["text"] = ", ".join(split_bom_filter_terms(normalized.get("text")))
+        column_filters = normalized.get("column_filters")
+        normalized["column_filters"] = {
+            key: ", ".join(split_bom_filter_terms(value))
+            for key, value in column_filters.items()
+            if key in BOM_FILTER_COLUMNS and split_bom_filter_terms(value)
+        } if isinstance(column_filters, dict) else {}
         match_mode_aliases = {
             "normal": "normal",
             "normal filter": "normal",
@@ -16479,13 +16842,18 @@ class BomPage(QWidget):
     def _bom_tree_item_matches_advanced_filter(self, item: QTreeWidgetItem, filters: dict) -> bool:
         if self._is_folder_tree_item(item):
             return False
+        for key, query in (filters.get("column_filters") or {}).items():
+            if key in BOM_FILTER_COLUMNS:
+                column = BOM_FILTER_COLUMNS[key][0]
+                if not _matches_bom_column(key, self._bom_filter_item_value(item, column), query):
+                    return False
         text = str(filters.get("text") or "").strip()
         if text:
             payload = item.data(0, PDM_NODE_PAYLOAD_ROLE) or {}
             if not isinstance(payload, dict):
                 payload = {}
             haystack = " ".join([
-                str(item.text(col) or "") for col in range(BOM_COL_NAME, BOM_COL_STATUS + 1)
+                str(item.text(col) or "") for col in range(item.columnCount())
             ] + [
                 str(item.data(0, BOM_TREE_ITEM_NUMBER_ROLE) or ""),
                 str(item.data(0, BOM_TREE_AES_NUMBER_ROLE) or ""),
@@ -16583,6 +16951,16 @@ class BomPage(QWidget):
 
         return True
 
+    def _bom_filter_item_value(self, item: QTreeWidgetItem, column: int) -> str:
+        if column == BOM_COL_FILES:
+            return ", ".join(
+                f"{kind.upper()} {self._doc_export_text(item, kind)}" for kind in ("pdf", "step")
+            )
+        if column == BOM_COL_INTEGRITY:
+            payload = item.data(column, BOM_TREE_INTEGRITY_ROLE) or {}
+            return "Has integrity issues" if payload.get("state") == "warn" else "Healthy"
+        return item.text(column)
+
     def show_advanced_filter_dialog(self):
         existing = getattr(self, "_advanced_filter_dialog", None)
         if existing is not None and existing.isVisible():
@@ -16607,8 +16985,8 @@ class BomPage(QWidget):
         layout.setSpacing(10)
 
         intro = QLabel(
-            "Filter the visible BOM by text, lifecycle state, owner, document health, issues, and integrity. "
-            "Separate text values with commas to match any value."
+            "Filter by any BOM column, including hidden columns. "
+            "All filled fields must match. Separate values with commas to match any value in a field."
         )
         intro.setWordWrap(True)
         intro.setStyleSheet("color:#475569;")
@@ -16730,7 +17108,36 @@ class BomPage(QWidget):
         grid.addWidget(QLabel("Issues"), 6, 2)
         grid.addWidget(issue_combo, 6, 3)
 
-        layout.addLayout(grid)
+        tabs = QTabWidget()
+        general = QWidget()
+        general_layout = QVBoxLayout(general)
+        general_layout.addLayout(grid)
+        tabs.addTab(general, "General")
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        column_page = QWidget()
+        column_grid = QGridLayout(column_page)
+        column_grid.setColumnStretch(1, 1)
+        inputs = {}
+        column_filters = current.get("column_filters") or {}
+        keys = ["cad_revision", *(key for key in BOM_FILTER_COLUMNS if key != "cad_revision")]
+        for index, key in enumerate(keys):
+            _column, label = BOM_FILTER_COLUMNS[key]
+            field = QLineEdit(str(column_filters.get(key) or ""))
+            field.setObjectName(f"bomFilterColumn_{key}")
+            field.setPlaceholderText("Exact revision, e.g. A010" if key == "cad_revision" else "")
+            if key == "files":
+                field.setPlaceholderText("e.g. PDF OK, STEP Missing")
+            elif key == "integrity":
+                field.setPlaceholderText("Healthy or Has integrity issues")
+            column_grid.addWidget(QLabel(label), index, 0)
+            column_grid.addWidget(field, index, 1)
+            inputs[key] = field
+        scroll.setWidget(column_page)
+        tabs.addTab(scroll, "Columns")
+        tabs.setCurrentIndex(1)
+        layout.addWidget(tabs)
 
         show_parent_check = QCheckBox("Show parent branches for matching child items")
         show_parent_check.setChecked(bool(current.get("show_parent_matches", True)))
@@ -16756,6 +17163,7 @@ class BomPage(QWidget):
 
         buttons = QDialogButtonBox()
         apply_btn = buttons.addButton("Apply", QDialogButtonBox.ApplyRole)
+        apply_btn.setDefault(True)
         save_btn = buttons.addButton("Save As...", QDialogButtonBox.ActionRole)
         clear_btn = buttons.addButton("Clear Filter", QDialogButtonBox.ResetRole)
         close_btn = buttons.addButton(QDialogButtonBox.Close)
@@ -16765,6 +17173,10 @@ class BomPage(QWidget):
             return {
                 "text": text_input.text().strip(),
                 "text_match_mode": text_match_combo.currentData(),
+                "column_filters": {
+                    key: field.text().strip() for key, field in inputs.items()
+                    if field.text().strip()
+                },
                 "work_state": work_combo.currentText(),
                 "work_owner": owner_combo.currentText(),
                 "status": status_combo.currentText(),
@@ -16934,6 +17346,7 @@ class BomPage(QWidget):
             (0, BOM_TREE_ITEM_NUMBER_ROLE),
             (0, BOM_TREE_AES_NUMBER_ROLE),
             (0, BOM_TREE_INWORK_ROLE),
+            (0, BOM_TREE_CHECKOUT_SCOPE_ROLE),
             (0, BOM_TREE_IS_ASSEMBLY_ROLE),
             (0, BOM_TREE_ISSUE_ROLE),
             (0, BOM_TREE_CATEGORY_ROLE),
@@ -17128,10 +17541,8 @@ class BomPage(QWidget):
             return set()
         try:
             query = str(self.search_input.text() or "").strip()
-            advanced_text = str(
-                (self._bom_advanced_filters or {}).get("text") or ""
-            ).strip()
-            if query or advanced_text:
+            filters = self._bom_advanced_filters or {}
+            if query and not (filters.get("column_filters") or filters.get("text")):
                 return self._ebom_db_filter_item_ids(query=query)
         except Exception:
             pass
@@ -17143,6 +17554,7 @@ class BomPage(QWidget):
             for item in self._iter_tree_items(tree):
                 if (
                     item.isHidden()
+                    or item.data(0, BOM_TREE_FILTER_MATCH_ROLE) is False
                     or self._is_folder_tree_item(item)
                     or self._is_lazy_placeholder(item)
                     or item.data(0, PDM_OBJECT_KIND_ROLE) == PDM_OBJECT_CAD
@@ -19156,6 +19568,12 @@ class BomPage(QWidget):
                 continue
 
         self.missing_files = kept + new_rows
+        if new_rows:
+            self._missing_files_by_part[pid] = new_rows
+        else:
+            self._missing_files_by_part.pop(pid, None)
+        if self._diagnostics_started and not self._diagnostics_finished:
+            self._diagnostic_parts_refreshed_during_scan.add(pid)
         self._rebuild_missing_ids()
 
         try:
@@ -19385,6 +19803,12 @@ class BomPage(QWidget):
                 item.setBackground(column, QBrush(QColor("#e7f5ec")) if status == "released" else QBrush())
                 item.setForeground(column, QBrush())
 
+    def _set_project_revision_highlight(self, enabled: bool) -> None:
+        version = self._project_version_label if enabled else ""
+        for tree in (self.tree, self._search_tree, self._ebom_tree, self._ebom_filter_tree, self._cad_tree):
+            tree.project_revision_highlight = version
+            tree.viewport().update()
+
     def _apply_tree_item_data(self, item: QTreeWidgetItem, info: dict) -> None:
         part_id = info.get("id")
         existing_path = str(item.data(0, BOM_TREE_PATH_ROLE) or "")
@@ -19392,6 +19816,7 @@ class BomPage(QWidget):
         existing_is_assembly = bool(item.data(0, BOM_TREE_IS_ASSEMBLY_ROLE))
         issues = self._issues_for_part(part_id)
         locked_txt = ""
+        checkout_scope = {"item_only": False, "tooltip": ""}
         try:
             branch_checkout = (getattr(self, "_active_branch_checkouts", {}) or {}).get(int(part_id))
         except (TypeError, ValueError):
@@ -19400,10 +19825,29 @@ class BomPage(QWidget):
             who = str(branch_checkout.get("checked_out_by") or "").strip()
             branch_name = str(branch_checkout.get("branch_name") or "branch")
             locked_txt = f"Branch {branch_name} In Work ({who})" if who else f"Branch {branch_name} In Work"
+            checkout_scope["tooltip"] = locked_txt
         if info.get("locked"):
             who = str(info.get("locked_by_username") or "").strip()
-            master_lock_text = f"Master In Work ({who})" if who else "Master In Work"
+            master_lock_text = f"In Work ({who})" if who else "In Work"
+            if branch_checkout:
+                master_lock_text = "Master " + master_lock_text
             locked_txt = (locked_txt + " · " + master_lock_text) if locked_txt else master_lock_text
+            cad_checked_out = info.get("has_checked_out_cad")
+            if cad_checked_out is None and part_id is not None:
+                try:
+                    cad_checked_out = bool(self.bom_service.checked_out_cad_for_item(int(part_id)))
+                except Exception:
+                    pass
+            checkout_scope["item_only"] = cad_checked_out is False and not branch_checkout
+            owner_text = f" by {who}" if who else ""
+            scope_text = {
+                True: "Associated CAD is also checked out.",
+                False: "Item only. No associated CAD is checked out.",
+                None: "Associated CAD checkout status is unavailable.",
+            }[cad_checked_out]
+            checkout_scope["tooltip"] = "\n".join(filter(None, (
+                checkout_scope["tooltip"], f"Item checked out{owner_text}. {scope_text}",
+            )))
 
         row_text = str(info.get("_tree_row_text") or info.get("_tree_row_number") or "").strip()
         if not row_text:
@@ -19428,6 +19872,8 @@ class BomPage(QWidget):
             if not current_label.startswith("PRO  "):
                 item.setText(BOM_COL_NAME, f"PRO  {current_label}")
         item.setData(0, BOM_TREE_INWORK_ROLE, locked_txt)
+        item.setData(0, BOM_TREE_CHECKOUT_SCOPE_ROLE, checkout_scope)
+        item.setToolTip(BOM_COL_NAME, checkout_scope["tooltip"])
         has_lazy_metadata = "_has_children" in info
         has_structural_children = any(
             item.child(index).data(0, PDM_OBJECT_KIND_ROLE) != PDM_OBJECT_CAD
@@ -19530,7 +19976,8 @@ class BomPage(QWidget):
                 item.setData(BOM_COL_FILES, BOM_TREE_FILES_ROLE, _file_badges_payload(part_id, issues, empty_summary))
                 item.setData(BOM_COL_INTEGRITY, BOM_TREE_INTEGRITY_ROLE, _integrity_payload(part_id, self._missing_files_by_part, self.missing_ids))
                 item.setIcon(BOM_COL_NAME, _bom_type_icon(info.get("type")))
-                self._queue_indicator_refresh(item, part_id)
+                if not info.get("_skip_indicator_queue"):
+                    self._queue_indicator_refresh(item, part_id)
                 return
             summary = self._indicator_summary_for_part(part_id, issues)
             self._apply_native_work_status(item, part_id)
@@ -19538,8 +19985,8 @@ class BomPage(QWidget):
             item.setData(BOM_COL_INTEGRITY, BOM_TREE_INTEGRITY_ROLE, _integrity_payload(part_id, self._missing_files_by_part, self.missing_ids))
             item.setIcon(BOM_COL_NAME, _bom_type_icon(info.get("type")))
             tips0 = []
-            if locked_txt:
-                tips0.append(locked_txt)
+            if checkout_scope["tooltip"]:
+                tips0.append(checkout_scope["tooltip"])
             direct_active = int(issue_summary.get("direct_active_count", issue_summary.get("active_count") or 0) or 0)
             inherited_active = int(issue_summary.get("inherited_active_count") or 0)
             if direct_active and inherited_active:
@@ -22733,7 +23180,8 @@ class BomPage(QWidget):
             str(summary.get("step", {}).get("tooltip", "STEP: unknown")),
         ]))
         name_tips = []
-        locked_text = str(item.data(0, BOM_TREE_INWORK_ROLE) or "")
+        checkout_scope = item.data(0, BOM_TREE_CHECKOUT_SCOPE_ROLE) or {}
+        locked_text = checkout_scope.get("tooltip") or str(item.data(0, BOM_TREE_INWORK_ROLE) or "")
         if locked_text:
             name_tips.append(locked_text)
         issue_summary = item.data(0, BOM_TREE_ISSUE_ROLE) or {}
@@ -24791,7 +25239,7 @@ class BomPage(QWidget):
             "text_match_mode": "Text match mode",
             "work_state": "Work state",
             "work_owner": "Owner",
-            "status": "Development State",
+            "status": "Item Status",
             "type": "Type",
             "revision": "Revision",
             "categories": "Categories",
@@ -24818,6 +25266,9 @@ class BomPage(QWidget):
                     rows.append((label, "First occurrence only"))
                 else:
                     rows.append((label, str(value)))
+        for key, value in (filters.get("column_filters") or {}).items():
+            if key in BOM_FILTER_COLUMNS:
+                rows.append((BOM_FILTER_COLUMNS[key][1], value))
         search_query = ""
         try:
             search_query = self.search_input.text().strip()

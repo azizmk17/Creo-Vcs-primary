@@ -3,7 +3,7 @@ import re
 import hashlib
 import json
 import sqlite3
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from collections import defaultdict
 from typing import Optional
 
@@ -1480,6 +1480,38 @@ class PdmRepository:
                     (str(workspace_id),),
                 ).fetchall()
             ]
+
+    def items_with_checked_out_cad(self, item_ids) -> set[int]:
+        """Get checkout scope for a batch of Item rows without per-row queries."""
+        ids = sorted({int(value) for value in item_ids})
+        result = set()
+        if not ids:
+            return result
+        with closing(self.get_conn()) as conn:
+            for offset in range(0, len(ids), 500):
+                batch = ids[offset:offset + 500]
+                placeholders = ",".join("?" for _ in batch)
+                rows = conn.execute(f"""
+                    WITH active_models AS (
+                        SELECT id FROM cad_documents WHERE checked_out_by IS NOT NULL
+                        UNION
+                        SELECT drawing_owner_cad_document_id FROM cad_documents
+                        WHERE checked_out_by IS NOT NULL AND upper(category)='DRAWING'
+                          AND drawing_owner_cad_document_id IS NOT NULL
+                    ), related_items AS (
+                        SELECT d.checkout_item_id AS item_id
+                        FROM active_models c JOIN cad_documents d ON d.id=c.id
+                        UNION
+                        SELECT l.item_id FROM active_models c
+                        JOIN cad_document_checkout_items l ON l.cad_document_id=c.id
+                        UNION
+                        SELECT a.item_id FROM active_models c
+                        JOIN cad_item_associations a ON a.cad_document_id=c.id AND a.active=1
+                    )
+                    SELECT item_id FROM related_items WHERE item_id IN ({placeholders})
+                """, batch)
+                result.update(int(row[0]) for row in rows)
+        return result
 
     def list_checked_out_cad_for_item(self, item_id: int, *, connection=None) -> list[dict]:
         """Return every active CAD working copy associated with one Item.

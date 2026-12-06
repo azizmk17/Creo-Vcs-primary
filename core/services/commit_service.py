@@ -2,6 +2,7 @@
 import os
 import re
 import shutil
+import tempfile
 from datetime import datetime
 import uuid
 import json
@@ -11,6 +12,7 @@ from core.repositories.commit_repository import CommitRepository
 from core.repositories.bom_repository import BomRepository
 from core.repositories.bom_revision_repository import BomRevisionRepository
 from core.repositories.lock_repository import LockRepository
+from core.repositories.permission_repository import PermissionRepository
 from core.repositories.user_repository import UserRepository
 from core.repositories.signature_repository import SignatureRepository
 from core.services.user_service import UserService
@@ -552,14 +554,38 @@ class CommitService(BaseService):
         workspace_expectations=None,
         target_commit_id: str | None = None,
         duplicate_action: str = "error",
+        review_batch_cad_ids=(),
     ):
         designer_user = self.user_service.get_user_by_username(designer)
         if not designer_user:
             raise ValueError("Unknown designer user")
         designer_id = designer_user.id
 
+        rework = self.commit_repository.review_rework_for_files(
+            int(self.session.project_id), designer_id,
+            {self._clean_creo_file_name(path) for path in (uncommitted_parts or [])},
+            cad_document_ids=review_batch_cad_ids,
+        )
         target_rows = []
         requested_commit_id = str(target_commit_id or "").strip()
+        previous_review_commit = None
+        if rework:
+            if int(designer_id) != int(self.user_id) and not PermissionRepository().user_has_permission(
+                int(self.user_id), "merge", int(self.session.project_id),
+            ):
+                raise PermissionError("Only the assigned designer or a Master can resubmit this review.")
+            correction_id = str(rework.get("correction_id") or "")
+            if correction_id:
+                if rework["correction_status"] != "Pending":
+                    raise ValueError("The corrected submission is already validated. Ask a reviewer to return it before submitting another correction.")
+                if requested_commit_id and requested_commit_id != correction_id:
+                    raise ValueError(f"Add these files to correction {correction_id} for the returned review.")
+                requested_commit_id = correction_id
+            else:
+                previous_review_commit = rework["commit_id"]
+                if requested_commit_id and requested_commit_id != previous_review_commit:
+                    raise ValueError("Create a new correction for the returned review rather than adding these files to another submission.")
+                requested_commit_id = ""
         if requested_commit_id:
             target_rows = self.commit_repository.get_rows_by_commit_id(
                 requested_commit_id, int(self.session.project_id)
@@ -569,7 +595,7 @@ class CommitService(BaseService):
             first_target = target_rows[0]
             if any(str(row.get("status") or "").lower() != "pending" for row in target_rows):
                 raise ValueError("Only a Pending commit can receive additional Creo files.")
-            if int(first_target.get("designer") or 0) != int(designer_id):
+            if any(int(row.get("designer") or 0) != int(designer_id) for row in target_rows):
                 raise ValueError("Files can only be added to your own pending commit.")
             self._assert_master_submissions_mutable([requested_commit_id])
             commit_id = requested_commit_id
@@ -631,7 +657,14 @@ class CommitService(BaseService):
                     skipped_files.append(filename)
                     continue
                 blocked_reason = ""
-                if any(int(row.get("designer") or 0) != int(designer_id) for row in pending_rows):
+                if rework or self.commit_repository.has_review_predecessor(
+                    int(self.session.project_id), [row.get("commit_id") for row in pending_rows],
+                ):
+                    blocked_reason = (
+                        f"{base_f_name} is already submitted for review. Keep the staged copy or withdraw "
+                        "the submission before replacing it."
+                    )
+                elif any(int(row.get("designer") or 0) != int(designer_id) for row in pending_rows):
                     blocked_reason = f"Pending commit for {base_f_name} belongs to another user and cannot be replaced."
                 else:
                     try:
@@ -1099,6 +1132,11 @@ class CommitService(BaseService):
                     except OSError:
                         pass
 
+            if previous_review_commit:
+                self.commit_repository.link_review_resubmission(
+                    self.session.project_id, previous_review_commit, commit_id, designer_id, self.user_id,
+                )
+
             for _existed, backup in destination_backups.values():
                 if backup and safe_exists(backup):
                     try:
@@ -1160,6 +1198,7 @@ class CommitService(BaseService):
                 "item_ids": affected_part_ids,
                 "cad_document_ids": affected_cad_ids,
                 "status": "Pending",
+                "resubmitted_from": previous_review_commit,
             },
         )
         return {
@@ -1170,105 +1209,12 @@ class CommitService(BaseService):
             "skipped_files": skipped_files,
             "affected_part_ids": affected_part_ids,
             "affected_cad_document_ids": affected_cad_ids,
+            "resubmitted_from": previous_review_commit,
         }
 
     @require_permission("merge")
-    @timed("commit.push_master")
     def push_unvalidated_to_master(self, commit_id: str) -> dict:
-        """Master/admin publication of a whole Pending snapshot, without approval."""
-        from core.services.master_work_service import MasterWorkService
-
-        project_id = int(self.session.project_id)
-        logical_id = str(commit_id or "").strip()
-        rows = self.commit_repository.get_rows_by_commit_id(logical_id, project_id)
-        if not rows or any(int(row.get("project_id") or 0) != project_id for row in rows):
-            raise ValueError("The submission was not found in the active project.")
-        if any(str(row.get("status") or "").casefold() != "pending" for row in rows):
-            raise ValueError("Only a wholly Pending submission can be pushed as under development.")
-        project = self.project_service.get_project_by_id(project_id) or {}
-        working = str(project.get("working_directory") or "")
-        if not working:
-            raise ValueError("A project working directory is required to push to master.")
-        commits_root = os.path.realpath(os.path.join(working, "commits"))
-        snapshots = self.snapshot_service.verify_pending_snapshot(
-            commits_root, project_id, logical_id, rows
-        )
-        items = {}
-        for row in rows:
-            filename = os.path.basename(str(row.get("filename") or ""))
-            key = filename.casefold()
-            snapshot = snapshots[key]
-            source = os.path.realpath(os.path.join(commits_root, snapshot["path"]))
-            if os.path.commonpath((commits_root, source)) != commits_root:
-                raise ValueError("The frozen native file is outside the submission store.")
-            item = items.setdefault(key, {
-                "filename": filename, "dest_path": source,
-                "snapshot_sha256": snapshot["sha256"], "part_ids": [],
-                "cad_document_id": row.get("cad_document_id"), "source_order": 0,
-            })
-            item["source_order"] = max(item["source_order"], int(row["id"]))
-            if row.get("part_id") is not None:
-                item["part_ids"].append(int(row["part_id"]))
-        master_path = MasterWorkService.publish(
-            working, logical_id, list(items.values()), actor_user_id=int(self.session.user_id),
-            always_new=True,
-            is_validated_commit=lambda source: self.commit_repository.is_validated_master_commit(source, project_id),
-            on_published=lambda: self._finalize_master_publication(rows, list(items.values()), working),
-        )
-        # Database check-ins are already durable. Local/remote workspace cleanup
-        # is queued separately and must not roll back published Master files.
-        from core.services.cad_workspace_service import CadWorkspaceService
-        try:
-            CadWorkspaceService().process_pending_approval_releases(
-                self.commit_repository.db_name, approval_key="master-" + logical_id)
-        except Exception:
-            pass  # The durable release queue is retried by workspace maintenance.
-        result = {
-            "commit_id": logical_id, "master_path": master_path,
-            "affected_part_ids": sorted({int(row["part_id"]) for row in rows if row.get("part_id") is not None}),
-            "affected_cad_document_ids": sorted({int(row["cad_document_id"]) for row in rows if row.get("cad_document_id") is not None}),
-            "status": "Integrated", "native_state": "Under development",
-        }
-        self.emit_project_event(
-            "commit.pushed_under_development", entity_type="COMMIT", entity_id=logical_id,
-            payload={**result, "item_ids": result["affected_part_ids"],
-                     "cad_document_ids": result["affected_cad_document_ids"]}, project_id=project_id,
-        )
-        return result
-
-    def _finalize_master_publication(self, rows, published_files, working):
-        """Publish the whole Pending group and close its CAD/Item locks atomically."""
-        from core.services.merge_service import MergeService
-
-        merge = MergeService(working, os.path.join(working, "commits"), working)
-        merge.commit_repository = self.commit_repository
-        merge.session = self.session
-        by_name = {str(item["filename"]).casefold(): item for item in published_files}
-        entries = []
-        for row in rows:
-            item = by_name[str(row["filename"]).casefold()]
-            filename = str(item["published_filename"])
-            cad_id = row.get("cad_document_id")
-            if cad_id is not None:
-                document = merge.bom_service.pdm_service.repo.get_cad_document(int(cad_id)) or {}
-                if (int(document.get("project_id") or 0) != int(self.session.project_id)
-                        or document.get("checked_out_by") is None
-                        or int(document["checked_out_by"]) != int(row.get("designer") or 0)):
-                    raise ValueError("The submitted CAD must be checked out by its designer in the active project before pushing to Master.")
-            entries.append({
-                "item_id": row.get("part_id"), "cad_document_id": cad_id,
-                "designer": row.get("designer"),
-                "commit_id": int(row["id"]), "source_commit_id": str(row["commit_id"]),
-                "project_id": int(row["project_id"]), "part_type": row.get("type"),
-                "new_filename": filename, "new_version": filename.rsplit(".", 1)[-1],
-                "pr_path": os.path.join(working, filename), "source_file_name": filename,
-                "creo_file_version": int(filename.rsplit(".", 1)[-1]),
-            })
-        merge.finalize_merge(
-            entries, int(self.session.user_id), "master-" + str(rows[0]["commit_id"]),
-            "Pushed to Master; Under development", under_development=True,
-            published_files=published_files, defer_workspace_cleanup=True,
-        )
+        raise ValueError("A validator must validate the submission before it can be pushed to Master.")
 
     @require_permission("commit")
     @timed("commit.push_branch")
@@ -1278,6 +1224,8 @@ class CommitService(BaseService):
 
         project_id = int(self.session.project_id)
         logical_id = str(commit_id or "").strip()
+        if self.commit_repository.has_review_predecessor(int(self.session.project_id), [logical_id]):
+            raise ValueError("A correction for a returned Master review must go through that review.")
         rows = self.commit_repository.get_rows_by_commit_id(logical_id, project_id)
         if not rows or any(int(row.get("project_id") or 0) != project_id for row in rows):
             raise ValueError("The commit was not found in the active project.")
@@ -1405,6 +1353,44 @@ class CommitService(BaseService):
             },
         )
         return result
+
+    @require_permission("validate")
+    def return_submission_to_development(self, commit_id: str, reason: str, expected_snapshot=None) -> dict:
+        result = self.commit_repository.return_submission_to_development(
+            self.session.project_id, commit_id, self.session.user_id, reason, expected_snapshot,
+        )
+        self.emit_project_event(
+            "commit.changes_requested", entity_type="COMMIT", entity_id=commit_id,
+            project_id=result["project_id"], payload=result,
+        )
+        return result
+
+    def prepare_cad_review_copy(self, commit_id: str, project_id: int, expected_snapshot=None) -> str:
+        rows = self.commit_repository.get_rows_by_commit_id(str(commit_id), int(project_id))
+        if not rows:
+            raise ValueError("The selected submission could not be found.")
+        project = self.project_service.get_project_by_id(int(project_id)) or {}
+        working = project.get("working_directory")
+        if not working:
+            raise ValueError("The submission's project working directory is unavailable.")
+        root = os.path.realpath(os.path.join(working, "commits"))
+        snapshot = self.snapshot_service.verify_pending_snapshot(
+            root, project_id, commit_id, rows, check_current=False,
+        )
+        if expected_snapshot is not None and snapshot["_snapshot_sha256"] != expected_snapshot:
+            raise ValueError("A newer snapshot is available. Reopen the review to see its files.")
+        folder = tempfile.mkdtemp(prefix="nexus-cad-review-")
+        try:
+            for filename in dict.fromkeys(os.path.basename(str(row["filename"])) for row in rows):
+                record = snapshot[filename.casefold()]
+                dest = os.path.join(folder, filename)
+                safe_copy2(os.path.join(root, record["path"]), dest)
+                if self._sha256(dest) != record["sha256"]:
+                    raise ValueError("Could not make a verified review copy of " + filename)
+        except Exception:
+            safe_rmtree(folder)
+            raise
+        return folder
 
 
     def get_commit_history (self):
@@ -1584,7 +1570,7 @@ class CommitService(BaseService):
             )
 
         for c in all_commits:
-            key = (c.designer, c.commit_id)
+            key = (c.project_id, c.designer, c.commit_id)
             if key not in grouped:
                 grouped[key] = {
                     "designer": c.designer,
@@ -1618,6 +1604,7 @@ class CommitService(BaseService):
 
         first = rows[0]
         status_order = {
+            "Superseded": 9, "Changes Requested": 8,
             "Withdrawn": 7, "Rejected": 6, "Reverted": 5,
             "Approved": 4, "Validated": 3, "Pending": 2, "Integrated": 1,
         }
@@ -1651,9 +1638,15 @@ class CommitService(BaseService):
                 item for item in pending_items
                 if item.get("file_role") not in {"exported_pdf", "exported_step"}
             ]
-        lifecycle_events = self.commit_repository.get_submission_lifecycle_events(
-            str(commit_id), int(project_id) if project_id is not None else None
-        )
+        review_project_id = int(first["project_id"])
+        lifecycle_events = self.commit_repository.get_submission_lifecycle_events(str(commit_id), review_project_id)
+        review_rounds, missing_review_files = self.commit_repository.get_review_rounds(review_project_id, commit_id)
+        snapshot_sha256 = None
+        if group_status in {"Pending", "Validated"}:
+            try:
+                snapshot_sha256 = self.snapshot_service.snapshot_identity(review_project_id, commit_id)
+            except ValueError:
+                pass
         return {
             "commit_id": str(commit_id),
             "title": first.get("title") or "",
@@ -1681,6 +1674,11 @@ class CommitService(BaseService):
             "engineering_files": engineering_files,
             "validation_docs": validation_docs,
             "lifecycle_events": lifecycle_events,
+            "review_rounds": review_rounds,
+            "missing_review_files": missing_review_files,
+            "review_snapshot_sha256": snapshot_sha256,
+            "approval_needs_retry": group_status == "Approved"
+            and self.commit_repository.approval_needs_retry(review_project_id, commit_id),
         }
 
     def _resolve_engineering_file_path(self, item: dict):
@@ -1760,18 +1758,35 @@ class CommitService(BaseService):
     @require_permission("validate")
     @timed("commit.validate")
     def validate_commit(self, commit_id: int, project_id: int = None,
-                        confirmed_issue_ids=None, rejected_issue_ids=None, validation_comment=""):
+                        confirmed_issue_ids=None, rejected_issue_ids=None, validation_comment="",
+                        expected_snapshot_sha256=None):
+        effective_project_id = int(project_id) if project_id is not None else int(self.session.project_id)
+        if effective_project_id != int(self.session.project_id):
+            raise PermissionError("Switch to the submission's project version before validating.")
+        rows = self.commit_repository.get_rows_by_commit_id(str(commit_id), effective_project_id)
+        options = {}
+        if rows and all(row.get("status") == "Pending" for row in rows):
+            project = self.project_service.get_project_by_id(effective_project_id) or {}
+            working = project.get("working_directory")
+            if not working:
+                raise ValueError("The submission's project working directory is unavailable.")
+            snapshot = self.snapshot_service.verify_pending_snapshot(
+                os.path.join(working, "commits"), effective_project_id, str(commit_id), rows,
+            )
+            digest = snapshot["_snapshot_sha256"]
+            if expected_snapshot_sha256 is not None and expected_snapshot_sha256 != digest:
+                raise ValueError("A newer snapshot is available. Reopen the review before validating.")
+            options = {"snapshot_sha256": digest, "expected_row_ids": {int(row["id"]) for row in rows}}
         result = self.commit_repository.validate(
             commit_id,
             self.session.user_id,
-            int(project_id) if project_id is not None else self.session.project_id,
+            effective_project_id, **options,
         )
         if not result:
             raise ValueError("The Pending submission was not found; refresh and retry.")
         self.issue_service.validate_commit_issues(
             str(commit_id), confirmed_issue_ids or [], rejected_issue_ids or [], validation_comment
         )
-        effective_project_id = int(project_id) if project_id is not None else self.session.project_id
         self.emit_project_event(
             "commit.validated",
             entity_type="COMMIT",

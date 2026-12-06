@@ -205,6 +205,8 @@ class MergeService(BaseService):
         return destination
 
     def _process_commit_attachments(self, commit_dir: str, commit_id: str, project_id: int | None) -> list[int]:
+        from core.services.commit_snapshot_service import _digest
+
         if not commit_dir:
             return []
         attachment_dir = os.path.join(commit_dir, "_engineering_attachments")
@@ -220,11 +222,15 @@ class MergeService(BaseService):
         project_version_label = self._project_version_label(project_id)
         for item in manifest.get("attachments") or []:
             part_id = int(item.get("part_id") or 0)
-            source_path = os.path.join(commit_dir, item.get("stored_rel_path") or "")
-            if not part_id or not safe_exists(source_path):
+            root = os.path.realpath(commit_dir)
+            source_path = os.path.realpath(os.path.join(root, item.get("stored_rel_path") or ""))
+            if (not part_id or os.path.commonpath((root, source_path)) != root
+                    or not os.path.isfile(source_path)):
                 raise ValueError(
                     f"Cannot vault engineering attachment; file is missing: {os.path.basename(source_path)}"
                 )
+            if item.get("sha256") and _digest(source_path) != item["sha256"]:
+                raise ValueError("The submitted engineering attachment has changed: " + os.path.basename(source_path))
             file_type = str(item.get("file_type") or "").strip().upper()
             file_role = str(item.get("file_role") or "").strip() or (
                 "exported_pdf" if file_type == "PDF"
@@ -510,6 +516,8 @@ class MergeService(BaseService):
             rows = self.commit_repository.get_rows_by_commit_id(logical_id, project_id)
             if not rows:
                 raise ValueError(f"Submission {logical_id} no longer exists in this project.")
+            if any(row.get("nexus_branch_id") for row in rows):
+                raise ValueError("A submission made on a Nexus Branch must go through that branch's workflow.")
             statuses = {str(row.get("status") or "").casefold() for row in rows}
             if statuses != {"validated"}:
                 raise ValueError(
@@ -843,7 +851,7 @@ class MergeService(BaseService):
                     parts, operation="merge", include_children=True
                 )
             journal = journal_service.begin(
-                project_id, logical_id, snapshot_hash, self.user_id, message
+                project_id, logical_id, snapshot_hash, self.user_id, message, require_validated=True
             )
             plan = journal_service.plan(journal)
             if not plan:
@@ -867,7 +875,7 @@ class MergeService(BaseService):
                     parts, operation="merge", include_children=True
                 )
             journal = journal_service.begin(
-                project_id, logical_id, snapshot_hash, self.user_id, message
+                project_id, logical_id, snapshot_hash, self.user_id, message, require_validated=True
             )
             plan = journal_service.plan(journal)
             if not plan:
@@ -876,6 +884,7 @@ class MergeService(BaseService):
                     self._build_approval_plan(journal, commit_data, snapshot_records),
                 )
 
+        self._assert_approval_retry_owner(journal, self.user_id)
         self.merge_id = str(journal["merge_id"])
         if not plan:
             plan = journal_service.plan(journal)
@@ -969,7 +978,7 @@ class MergeService(BaseService):
             )
             if {int(row.id) for row in selected_group} != {int(row.id) for row in complete_group}:
                 raise ValueError(f"Select every file in submission {logical_id}; partial approval is not allowed.")
-            payload = self._approve_submission(complete_group, message)
+            payload = self._approve_submission(complete_group, message, process_attachments=True)
             affected_parts.update(payload["affected_part_ids"])
             affected_cad.update(payload["affected_cad_document_ids"])
         return {

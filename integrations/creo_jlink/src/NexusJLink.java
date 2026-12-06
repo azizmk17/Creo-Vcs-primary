@@ -311,6 +311,9 @@ public class NexusJLink {
         addCommand("NexusPDM.Retrieve", "NexusRetrieve", "NexusRetrieveHelp", new CommandAction() {
             public void run() throws Exception { retrieve(); }
         });
+        addCommand("NexusPDM.PendingCommits", "NexusPendingCommits", "NexusPendingCommitsHelp", new CommandAction() {
+            public void run() throws Exception { openPendingCommits(); }
+        });
         addCommand("NexusPDM.Status", "NexusStatus", "NexusStatusHelp", new CommandAction() {
             public void run() throws Exception { showStatus(); }
         });
@@ -345,6 +348,21 @@ public class NexusJLink {
         addCommand("NexusPDM.ExportSettings", "NexusExportSettings", "NexusExportSettingsHelp", new CommandAction() {
             public void run() throws Exception { NexusDeliverableExporter.openSettings(session); }
         });
+        addCommand("NexusPDM.CheckDrawing", "NexusCheckDrawing", "NexusCheckDrawingHelp", new CommandAction() {
+            public void run() throws Exception {
+                Model model = requireCurrentModel();
+                if (!(model instanceof Model2D)) {
+                    throw new IllegalStateException("Activate a Creo drawing before running Check Drawing.");
+                }
+                NexusDrawingCheck.run((Model2D) model, api);
+            }
+        });
+        addCommand("NexusPDM.DrawingCheckSettings", "NexusDrawingCheckSettings", "NexusDrawingCheckSettingsHelp", new CommandAction() {
+            public void run() throws Exception {
+                Model model = currentOrActiveModel();
+                NexusDrawingCheckSettings.open(model instanceof Model2D ? (Model2D) model : null, api);
+            }
+        });
         addCommand("NexusPDM.Ballooning", "NexusBallooning", "NexusBallooningHelp", new CommandAction() {
             public void run() throws Exception { NexusBallooningService.open(session); }
         });
@@ -358,6 +376,8 @@ public class NexusJLink {
     ) throws jxthrowable {
         boolean connectionRequired = !"NexusPDM.Connect".equals(commandName)
             && !"NexusPDM.ExportSettings".equals(commandName)
+            && !"NexusPDM.CheckDrawing".equals(commandName)
+            && !"NexusPDM.DrawingCheckSettings".equals(commandName)
             && !"NexusPDM.Deliverables".equals(commandName)
             && !"NexusPDM.Ballooning".equals(commandName)
             && !"NexusPDM.OpenDrawings".equals(commandName);
@@ -367,7 +387,10 @@ public class NexusJLink {
         // from Creo's configured text/resource directories. Leaving the icon
         // unset makes Creo display the command label instead.
         if (!"NexusPDM.OpenDrawings".equals(commandName)
+            && !"NexusPDM.PendingCommits".equals(commandName)
             && !"NexusPDM.ExportSettings".equals(commandName)
+            && !"NexusPDM.CheckDrawing".equals(commandName)
+            && !"NexusPDM.DrawingCheckSettings".equals(commandName)
             && !"NexusPDM.MasterMode".equals(commandName)
             && !"NexusPDM.Ballooning".equals(commandName)) {
             String iconName = commandName.substring("NexusPDM.".length());
@@ -427,7 +450,8 @@ public class NexusJLink {
     }
 
     static boolean masterModeAllowsLocalEdit(Model model) {
-        if (!masterModeEnabled || !connected || api == null || model == null) return false;
+        if (!masterModeEnabled || !connected || api == null || model == null
+            || isPendingReviewModel(model)) return false;
         try {
             Map<String, Object> context = api.getContext();
             Map<String, Object> user = MiniJson.object(context.get("user"));
@@ -481,7 +505,13 @@ public class NexusJLink {
         String workspaceId = selectedWorkspace == null
             ? ""
             : MiniJson.text(selectedWorkspace, "id");
-        return api.resolveCad(logicalModelFileName(model), workspaceId);
+        Map<String, Object> status = api.resolveCad(logicalModelFileName(model), workspaceId);
+        if (isPendingReviewModel(model)) {
+            status.put("can_modify", Boolean.FALSE);
+            status.put("can_checkin", Boolean.FALSE);
+            status.put("read_only_reason", "Pending review copy");
+        }
+        return status;
     }
 
     private static String projectLabel(Map<String, Object> project) {
@@ -727,6 +757,125 @@ public class NexusJLink {
         return "Related drawing";
     }
 
+    private static void openPendingCommits() throws Exception {
+        List<Object> commits = api.pendingCommits();
+        if (commits.isEmpty()) {
+            NexusDialogs.info("This project has no Pending commits.", "Nexus Pending Commits");
+            return;
+        }
+        NexusDialogs.PendingCommitSelection selection = NexusDialogs.choosePendingCommit(commits);
+        if (selection == null) return;
+        Map<String, Object> workspace = requireWorkspace();
+        Map<String, Object> result;
+        try {
+            result = api.openPendingCommit(selection.commit, selection.files, MiniJson.text(workspace, "id"));
+        } catch (NexusApiException error) {
+            if ("route_not_found".equals(error.getCode())) {
+                throw new IllegalStateException(
+                    "The running Nexus desktop app uses an older Creo bridge. Close and reopen Nexus, "
+                        + "then use Connect to Active Project in Creo before opening Pending Commits."
+                );
+            }
+            throw error;
+        }
+        File workspaceRoot = new File(MiniJson.text(workspace, "path")).getCanonicalFile();
+        File reviewDirectory = new File(MiniJson.text(result, "directory")).getCanonicalFile();
+        if (reviewDirectory.equals(workspaceRoot) || !reviewDirectory.toPath().startsWith(workspaceRoot.toPath())) {
+            throw new IllegalStateException(
+                "Nexus returned a review folder outside the selected local workspace. Reselect the workspace and try again."
+                    + "\n\nSelected workspace: " + workspaceRoot + "\nReview folder: " + reviewDirectory
+            );
+        }
+        String directory = reviewDirectory.getPath();
+        Set<String> packageNames = new LinkedHashSet<String>();
+        for (Object raw : MiniJson.array(result.get("files"))) {
+            String filename = MiniJson.text(MiniJson.object(raw), "filename");
+            packageNames.add(logicalCreoFileName(filename).toLowerCase(java.util.Locale.ROOT));
+        }
+        Set<String> conflicts = new LinkedHashSet<String>();
+        Models loaded = session.ListModels();
+        if (loaded != null) {
+            for (int index = 0; index < loaded.getarraysize(); index++) {
+                Model model = loaded.get(index);
+                if (model == null) continue;
+                String name = delegatedModelFileName(model).toLowerCase(java.util.Locale.ROOT);
+                if (packageNames.contains(name)) conflicts.add(name);
+            }
+        }
+        if (!conflicts.isEmpty()) {
+            throw new IllegalStateException(
+                "Creo already has copies of " + join(conflicts, ", ")
+                + " in session. Save any work and erase those copies before opening the review."
+            );
+        }
+
+        List<String> roots = new ArrayList<String>();
+        List<String> drawings = new ArrayList<String>();
+        for (Object raw : MiniJson.array(result.get("root_files"))) {
+            String filename = String.valueOf(raw);
+            if (logicalCreoFileName(filename).toLowerCase(java.util.Locale.ROOT).endsWith(".drw")) {
+                drawings.add(filename);
+            } else {
+                roots.add(filename);
+            }
+        }
+        roots.addAll(drawings);
+        String previousDirectory = session.GetCurrentDirectory();
+        List<Model> opened = new ArrayList<Model>();
+        try {
+            session.ChangeDirectory(directory);
+            for (String filename : roots) {
+                ModelDescriptor descriptor = pfcModel.ModelDescriptor_CreateFromFileName(
+                    logicalCreoFileName(filename)
+                );
+                Matcher iteration = Pattern.compile("\\.(\\d+)$").matcher(filename);
+                if (iteration.find()) descriptor.SetFileVersion(Integer.valueOf(iteration.group(1)));
+                Model model = session.RetrieveModel(descriptor);
+                if (model == null || !modelIsInsideWorkspace(model, directory)) {
+                    throw new IllegalStateException("Creo did not load the review copy of " + filename + ".");
+                }
+                Map<String, LoadedModelInfo> dependencies = new LinkedHashMap<String, LoadedModelInfo>();
+                walkLoadedModels(dependencies, model, "review", new LinkedHashSet<String>());
+                for (LoadedModelInfo dependency : dependencies.values()) {
+                    if (!modelIsInsideWorkspace(delegatedGenericModel(dependency.model), directory)) {
+                        throw new IllegalStateException(
+                            "Creo resolved " + dependency.model.GetFileName()
+                            + " outside the review package. Erase the external copy and reopen the review."
+                        );
+                    }
+                }
+                opened.add(model);
+            }
+        } finally {
+            session.ChangeDirectory(previousDirectory);
+        }
+        installCommandGuards();
+        for (Model model : opened) activateModel(model);
+    }
+
+    static boolean isPendingReviewModel(Model model) {
+        if (model == null) return false;
+        try {
+            String origin = model.GetOrigin();
+            if (origin == null || !origin.toLowerCase(java.util.Locale.ROOT)
+                .contains("nexus-creo-pending-reviews")) return false;
+            File path = new File(origin).getCanonicalFile();
+            for (; path != null; path = path.getParentFile()) {
+                File parent = path.getParentFile();
+                if (parent != null && path.getName().toLowerCase(java.util.Locale.ROOT).startsWith("review-")
+                    && "nexus-creo-pending-reviews".equalsIgnoreCase(parent.getName())) return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static void requireNotPendingReviewModel(Model model) {
+        if (isPendingReviewModel(model)) {
+            throw new IllegalStateException("This is a read-only Pending review copy. Open the CAD from its Nexus checkout workspace to edit it.");
+        }
+    }
+
     private static Map<String, Object> chooseProjectCadDocument(String title) throws Exception {
         List<Object> raw;
         try {
@@ -828,6 +977,7 @@ public class NexusJLink {
     }
 
     private static void reviseCurrent() throws Exception {
+        requireNotPendingReviewModel(currentOrActiveModel());
         Map<String, Object> status = resolveCurrentModel();
         if (MiniJson.bool(status, "can_modify")) {
             throw new IllegalStateException(
@@ -851,6 +1001,7 @@ public class NexusJLink {
     }
 
     private static void releaseCurrent() throws Exception {
+        requireNotPendingReviewModel(currentOrActiveModel());
         Map<String, Object> status = resolveCurrentModel();
         if (MiniJson.text(status, "checkout_state").length() > 0
             && !"CHECKED_IN".equals(MiniJson.text(status, "checkout_state"))) {
@@ -989,6 +1140,11 @@ public class NexusJLink {
         authorizedEditModels.remove();
     }
 
+    static boolean beginBalloonEdit(Model drawing) throws Exception {
+        requireNotPendingReviewModel(drawing);
+        return !connected || beginEditCommand();
+    }
+
     static void beginModelRegeneration(Model model) {
         String key = modelGuardKey(model);
         if (key.length() == 0) return;
@@ -1081,6 +1237,7 @@ public class NexusJLink {
 
     static boolean resolveModelConflict(Model model, boolean preserveLocalChanges)
         throws Exception {
+        requireNotPendingReviewModel(model);
         if (model == null || api == null) return true;
         if (masterModeAllowsLocalEdit(model)) return true;
         if (isLocalDraftModel(model)) return true;
@@ -1114,6 +1271,7 @@ public class NexusJLink {
         Map<String, Object> workspace = requireWorkspace();
         installCommandGuards();
         Model current = requireCurrentModel();
+        requireNotPendingReviewModel(current);
         Map<String, Object> status = resolveCadForModel(current);
         if (!MiniJson.bool(status, "managed")) {
             if (!registerUnmanagedWorkspaceModel(current, workspace)) return;
@@ -1614,8 +1772,11 @@ public class NexusJLink {
         }
 
         List<Object> pendingCommits = MiniJson.array(plan.get("pending_commits"));
+        Object returnedReview = plan.get("review_rework");
+        String returnedCommitId = returnedReview instanceof Map
+            ? MiniJson.text(MiniJson.object(returnedReview), "commit_id") : "";
         String targetCommitId = "";
-        if (!pendingCommits.isEmpty()) {
+        if (returnedCommitId.length() == 0 && !pendingCommits.isEmpty()) {
             Object[] pendingOptions = new Object[pendingCommits.size() + 1];
             pendingOptions[0] = "Create a new pending commit";
             for (int index = 0; index < pendingCommits.size(); index++) {
@@ -1750,6 +1911,7 @@ public class NexusJLink {
         NexusDialogs.info(
             "CAD files staged in Pending commit " + targetCommitId + ":\n"
                 + joinList(staged, "\n") + skippedText
+                + (returnedCommitId.length() == 0 ? "" : "\n\nThis correction is linked to the returned review for " + returnedCommitId + ".")
                 + "\n\nThe CAD and associated Item checkouts remain active until approval and merge."
                 + structureNotice,
             "Nexus Check In"
@@ -1784,7 +1946,9 @@ public class NexusJLink {
         }
         Map<String, LoadedModelInfo> submissionModels = new LinkedHashMap<String, LoadedModelInfo>();
         for (LoadedModelInfo info : loaded.values()) {
+            if (isPendingReviewModel(info.model)) continue;
             Model generic = delegatedGenericModel(info.model);
+            if (isPendingReviewModel(generic)) continue;
             String name = delegatedModelFileName(generic).toLowerCase(java.util.Locale.ROOT);
             String instance = logicalCreoFileName(info.model.GetFileName());
             String context = name.equalsIgnoreCase(instance) ? info.source
@@ -2012,7 +2176,7 @@ public class NexusJLink {
         return new ArrayList<String>(names);
     }
 
-    private static String delegatedModelFileName(Model model) throws Exception {
+    static String delegatedModelFileName(Model model) throws Exception {
         String raw = model.GetFileName();
         String instance = logicalCreoFileName(raw);
         String generic = genericFamilyFileName(model, raw, instance);
@@ -2602,6 +2766,7 @@ public class NexusJLink {
 
     private static void undoCheckout() throws Exception {
         Model current = requireCurrentModel();
+        requireNotPendingReviewModel(current);
         Map<String, Object> status = resolveCadForModel(current);
         requireManaged(status);
         if (!MiniJson.bool(status, "can_modify")) {
@@ -3160,7 +3325,7 @@ public class NexusJLink {
         session.FlushCurrentWindow();
     }
 
-    private static String logicalCreoFileName(String fileName) {
+    static String logicalCreoFileName(String fileName) {
         String name = fileName == null ? "" : new File(fileName).getName();
         name = name.replaceFirst("(?i)\\.(prt|asm|drw)\\.\\d+$", ".$1");
         return name.replaceFirst(

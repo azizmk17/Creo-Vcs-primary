@@ -262,7 +262,11 @@ final class MiniJson {
                 while (!atEnd() && Character.isDigit(source.charAt(index))) index++;
             }
             String number = source.substring(start, index);
-            return decimal ? Double.valueOf(number) : Long.valueOf(number);
+            // A ternary between Double and Long promotes both branches to double.
+            if (decimal) {
+                return Double.valueOf(number);
+            }
+            return Long.valueOf(number);
         }
 
         private boolean consume(char expected) {

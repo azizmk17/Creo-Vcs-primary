@@ -19,8 +19,10 @@ import javax.swing.BoxLayout;
 import javax.swing.Icon;
 import javax.swing.JComboBox;
 import javax.swing.DefaultCellEditor;
+import javax.swing.DefaultListModel;
 import javax.swing.JDialog;
 import javax.swing.JLabel;
+import javax.swing.JList;
 import javax.swing.JTable;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
@@ -109,6 +111,82 @@ public final class NexusDialogs {
             return null;
         }
         return field.getText();
+    }
+
+    public static final class PendingCommitSelection {
+        public final Map<String, Object> commit;
+        public final List<String> files;
+
+        PendingCommitSelection(Map<String, Object> commit, List<String> files) {
+            this.commit = commit;
+            this.files = files;
+        }
+    }
+
+    public static PendingCommitSelection choosePendingCommit(final List<Object> commits) {
+        final JTable table = new JTable(new AbstractTableModel() {
+            private static final long serialVersionUID = 1L;
+            private final String[] columns = {"Submission", "Owner", "Access", "Created"};
+            public int getRowCount() { return commits.size(); }
+            public int getColumnCount() { return columns.length; }
+            public String getColumnName(int index) { return columns[index]; }
+            public Object getValueAt(int row, int column) {
+                Map<String, Object> commit = MiniJson.object(commits.get(row));
+                if (column == 0) return MiniJson.text(commit, "title") + " [" + MiniJson.text(commit, "commit_id") + "]";
+                if (column == 1) return MiniJson.text(commit, "owner");
+                if (column == 2) return MiniJson.bool(commit, "read_only") ? "Read only" : "Owner";
+                return MiniJson.text(commit, "created");
+            }
+        });
+        table.setRowHeight(24);
+        table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        table.setAutoCreateRowSorter(true);
+        table.setFillsViewportHeight(true);
+        table.getColumnModel().getColumn(0).setPreferredWidth(350);
+        final DefaultListModel<String> fileModel = new DefaultListModel<String>();
+        final JList<String> files = new JList<String>(fileModel);
+        files.setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION);
+        final JTextArea comment = new JTextArea(2, 70);
+        comment.setEditable(false);
+        comment.setLineWrap(true);
+        comment.setWrapStyleWord(true);
+        table.getSelectionModel().addListSelectionListener(new ListSelectionListener() {
+            public void valueChanged(ListSelectionEvent event) {
+                if (event.getValueIsAdjusting()) return;
+                fileModel.clear();
+                int row = table.getSelectedRow();
+                if (row < 0) {
+                    comment.setText("");
+                    return;
+                }
+                Map<String, Object> commit = MiniJson.object(commits.get(table.convertRowIndexToModel(row)));
+                comment.setText(MiniJson.text(commit, "message"));
+                comment.setCaretPosition(0);
+                for (Object file : MiniJson.array(commit.get("files"))) fileModel.addElement(String.valueOf(file));
+                if (!fileModel.isEmpty()) files.setSelectedIndex(0);
+            }
+        });
+        JScrollPane submissions = new JScrollPane(table);
+        submissions.setPreferredSize(new Dimension(770, 210));
+        JScrollPane nativeFiles = new JScrollPane(files);
+        nativeFiles.setBorder(BorderFactory.createTitledBorder("Submitted CAD files"));
+        nativeFiles.setPreferredSize(new Dimension(770, 150));
+        JPanel panel = new JPanel();
+        panel.setLayout(new BoxLayout(panel, BoxLayout.Y_AXIS));
+        panel.add(submissions);
+        panel.add(new JScrollPane(comment));
+        panel.add(nativeFiles);
+        panel.add(new JLabel("Review files are retrieved into the selected local workspace. Use the CAD checkout to edit."));
+        table.setRowSelectionInterval(0, 0);
+        String open = "Open Selected CAD";
+        JOptionPane pane = new JOptionPane(panel, JOptionPane.PLAIN_MESSAGE, 0, null,
+            new Object[] {open, "Close"}, open);
+        if (!open.equals(show(pane, "Nexus Pending Commits"))) return null;
+        int row = table.getSelectedRow();
+        List<String> selected = files.getSelectedValuesList();
+        if (row < 0 || selected.isEmpty()) return null;
+        return new PendingCommitSelection(
+            MiniJson.object(commits.get(table.convertRowIndexToModel(row))), selected);
     }
 
     public static Object choose(
@@ -754,7 +832,7 @@ public final class NexusDialogs {
         show(pane, title);
     }
 
-    private static Object show(JOptionPane pane, String title) {
+    static Object show(JOptionPane pane, String title) {
         return show(pane, title, null);
     }
 

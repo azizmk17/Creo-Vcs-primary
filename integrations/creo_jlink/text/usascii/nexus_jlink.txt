@@ -34,6 +34,30 @@ NexusRetrieveHelp
 Retrieve a managed CAD Document from the active Nexus product version
 #
 #
+NexusPendingCommits
+Pending Commits
+#
+#
+NexusPendingCommitsHelp
+Review submitted Creo CAD and its Master dependencies
+#
+#
+NexusCheckDrawing
+Check Drawing
+#
+#
+NexusCheckDrawingHelp
+Check the active drawing against the configured drawing rules
+#
+#
+NexusDrawingCheckSettings
+Drawing Check Settings
+#
+#
+NexusDrawingCheckSettingsHelp
+Configure required notes, title block fields, and drawing annotation checks
+#
+#
 NexusStatus
 Status
 #
@@ -115,11 +139,19 @@ Configure original filenames, PDF and STEP naming rules, and the Creo file revis
 #
 #
 NexusBallooning
-Ballooning Analysis
+Ballooning
 #
 #
 NexusBallooningHelp
-Read-only analysis of drawing dimensions for inspection ballooning
+Place sequentially numbered drawing balloons and align them to a reference
+#
+#
+%CINexusBalloonPlacePrompt
+Click to place balloon %0s. Middle-click, right-click, or press Esc to finish.
+#
+#
+%CINexusBalloonObjectPrompt
+Select a drawing object for balloon %0s. Press Esc to finish.
 #
 #
 NexusOpenDrawings

@@ -15,7 +15,7 @@ import re
 import json
 import uuid
 from utils import (
-    is_creo_file, safe_isdir
+    is_creo_file, safe_isdir, safe_isfile
 )
 from core.services.permission_decorators import require_permission
 
@@ -509,8 +509,21 @@ class DiagService:
         return results
     
 
+    def _published_native_names(self, working_dir):
+        from core.services.master_work_service import MasterWorkService
+
+        manifest = MasterWorkService.read_manifest(
+            working_dir, db_name=getattr(self.bom_repo, "db_name", None)
+        )
+        names = {}
+        for record in (manifest.get("files") or {}).values():
+            filename = str(record.get("path") or record.get("source_filename") or "")
+            if re.fullmatch(r"[^/\\]+\.(?:prt|asm|drw)(?:\.\d+)?", filename, re.IGNORECASE):
+                names[self._creo_base_name(filename).casefold()] = filename
+        return names
+
     def _sync_bom_record(self, working_dir, bom, files_in_dir=None, force_integrated_filenames=None,
-                         *, inventory=None, metadata_updates=None):
+                         *, inventory=None, metadata_updates=None, published_names=None):
         """Check missing/outdated files for one BOM row and keep base names in sync."""
         if not bom or not working_dir:
             return []
@@ -523,6 +536,14 @@ class DiagService:
                 force_integrated_filenames = set(self.repo.get_forced_integrated_filenames(self.session.project_id) or [])
             except Exception:
                 force_integrated_filenames = set()
+        if published_names is None:
+            published_names = self._published_native_names(working_dir)
+
+        def native_exists(filename, published_filename):
+            if inventory.exists(filename):
+                return True
+            # A publish can install the file after the directory inventory was built.
+            return bool(published_filename and safe_isfile(os.path.join(working_dir, filename)))
 
         result = []
         base_file_name = None
@@ -530,9 +551,11 @@ class DiagService:
 
         if bom.filename:
             base_file_name = self._creo_base_name(bom.filename)
-            if not inventory.exists(bom.filename):
-                result.append((bom.id, 'missing_file', bom.filename))
-            else:
+            published_filename = published_names.get(base_file_name.casefold())
+            current_filename = published_filename or bom.filename
+            if not native_exists(current_filename, published_filename):
+                result.append((bom.id, 'missing_file', current_filename))
+            elif not published_filename:
                 suffix = bom.filename.rsplit(".", 1)[-1]
                 if (suffix.isdigit() and int(suffix) < inventory.latest_version(base_file_name)
                         and bom.filename not in force_integrated_filenames):
@@ -540,8 +563,10 @@ class DiagService:
 
         if bom.drawing:
             base_drw_name = self._creo_base_name(bom.drawing)
-            if not inventory.exists(bom.drawing):
-                result.append((bom.id, 'missing_drawing', bom.drawing))
+            published_drawing = published_names.get(base_drw_name.casefold())
+            current_drawing = published_drawing or bom.drawing
+            if not native_exists(current_drawing, published_drawing):
+                result.append((bom.id, 'missing_drawing', current_drawing))
 
         if getattr(bom, "pdf_path", None):
             pdf_path = bom.pdf_path
@@ -596,13 +621,14 @@ class DiagService:
 
         result = []
         metadata_updates = []
+        published_names = self._published_native_names(working_dir)
         boms = self.bom_repo.get_all(self.session.project_id)
         for bom in boms:
             if cancel_cb and cancel_cb():
                 return []
             result.extend(self._sync_bom_record(
                 working_dir, bom, force_integrated_filenames=force_integrated_filenames,
-                inventory=inventory, metadata_updates=metadata_updates,
+                inventory=inventory, metadata_updates=metadata_updates, published_names=published_names,
             ))
 
         if metadata_updates and not (cancel_cb and cancel_cb()):

@@ -339,6 +339,11 @@ class CadStructureSyncService:
         with self.repo.get_conn() as conn:
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("BEGIN IMMEDIATE")
+            statuses = {row[0] for row in conn.execute("""
+                SELECT DISTINCT status FROM commits WHERE project_id=? AND commit_id=?
+            """, (int(project_id), commit_key))}
+            if statuses != {"Pending"}:
+                raise ValueError("Only a Pending submission can receive updated Creo relationships.")
             documents = conn.execute(
                 "SELECT * FROM cad_documents WHERE project_id=?", (int(project_id),)
             ).fetchall()

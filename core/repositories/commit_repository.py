@@ -184,6 +184,22 @@ class CommitRepository:
                 cur.execute("CREATE INDEX IF NOT EXISTS idx_commits_cad_document ON commits(cad_document_id, project_id)")
             except Exception:
                 pass
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS cad_review_rounds (
+                    project_id INTEGER NOT NULL,
+                    commit_id TEXT NOT NULL,
+                    review_id TEXT NOT NULL,
+                    previous_commit_id TEXT,
+                    round_number INTEGER NOT NULL DEFAULT 1,
+                    validated_snapshot_sha256 TEXT,
+                    PRIMARY KEY(project_id, commit_id),
+                    UNIQUE(project_id, previous_commit_id)
+                )
+            """)
+            cur.execute("""
+                CREATE INDEX IF NOT EXISTS idx_cad_review_rounds_review
+                ON cad_review_rounds(project_id, review_id, round_number)
+            """)
 
             conn.commit()
     # -------------------------------
@@ -217,6 +233,12 @@ class CommitRepository:
         nexus_branch_id=None,
     ) -> int:
         with self.get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("""
+                SELECT 1 FROM commits WHERE project_id=? AND commit_id=?
+                  AND (status<>'Pending' OR designer<>?) LIMIT 1
+            """, (int(project_id), str(commit_id), int(designer))).fetchone():
+                raise ValueError("The submission left the Pending queue. Create a new revision for further changes.")
             cur = conn.cursor()
             cur.execute("""
                 INSERT INTO commits (
@@ -420,17 +442,18 @@ class CommitRepository:
     def get_pending_and_validated(self, project_id: int):
         with self.get_conn() as conn:
             cur = conn.cursor()
-            cur.execute("""
+            queue_condition = self._review_queue_condition(conn)
+            cur.execute(f"""
                 SELECT c.*, u.username 
                 FROM commits c
                 JOIN users u ON c.designer = u.id
-                WHERE (c.status = 'Pending' OR c.status = 'Validated')  AND c.project_id=?
+                WHERE ({queue_condition}) AND c.project_id=?
             """, (project_id,))
             rows = cur.fetchall()
             return [self._row_to_commit(r) for r in rows]
 
     def get_pending_and_validated_for_family(self, project_id: int):
-        """Return pending+validated commits across all versions in the same project family.
+        """Return routing queue submissions across all versions in the same project family.
 
         If the projects table doesn't support root_project_id, falls back to the single project.
         """
@@ -451,20 +474,42 @@ class CommitRepository:
                 root_project_id = int(project_id)
 
             cur = conn.cursor()
+            queue_condition = self._review_queue_condition(conn)
             cur.execute(
-                """
+                f"""
                 SELECT c.*, u.username
                 FROM commits c
                 JOIN users u ON c.designer = u.id
                 JOIN projects p ON p.id = c.project_id
                 WHERE p.root_project_id = ?
-                  AND (c.status = 'Pending' OR c.status = 'Validated')
+                  AND ({queue_condition})
                 ORDER BY c.committed_at DESC
                 """,
                 (int(root_project_id),),
             )
             rows = cur.fetchall()
             return [self._row_to_commit(r) for r in rows]
+
+    @staticmethod
+    def _review_queue_condition(conn):
+        active = "c.status IN ('Pending', 'Validated', 'Changes Requested')"
+        if conn.execute("""
+            SELECT 1 FROM sqlite_master WHERE type='table' AND name='cad_submission_approvals'
+        """).fetchone():
+            active += """ OR (c.status='Approved' AND EXISTS (
+                SELECT 1 FROM cad_submission_approvals a
+                WHERE a.project_id=c.project_id AND a.commit_id=c.commit_id
+                  AND a.status NOT IN ('COMPLETED','REJECTED','WITHDRAWN')
+            ))"""
+        return active
+
+    def approval_needs_retry(self, project_id, commit_id):
+        with self.get_conn() as conn:
+            row = conn.execute("""
+                SELECT status FROM cad_submission_approvals WHERE project_id=? AND commit_id=?
+                ORDER BY rowid DESC LIMIT 1
+            """, (int(project_id), str(commit_id))).fetchone()
+            return bool(row and row[0] not in {"COMPLETED", "REJECTED", "WITHDRAWN"})
         
     def get_pending_commit_by_base_filename(self, base_file_name: str, project_id: int) -> Commit:
         with self.get_conn() as conn:
@@ -937,11 +982,12 @@ class CommitRepository:
                   "Pushed to master without validation; Under development"))
         return True
 
-    def validate(self, commit_id, checker,  project_id):
+    def validate(self, commit_id, checker, project_id, *, snapshot_sha256=None, expected_row_ids=None):
         with self.get_conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            rows = conn.execute("""
-                SELECT status FROM commits WHERE commit_id=? AND project_id=?
+            columns = "id,status,designer,nexus_branch_id" if snapshot_sha256 is not None else "status"
+            rows = conn.execute(f"""
+                SELECT {columns} FROM commits WHERE commit_id=? AND project_id=?
             """, (str(commit_id), int(project_id))).fetchall()
             if not rows:
                 return False
@@ -949,6 +995,25 @@ class CommitRepository:
             if statuses not in ({"Pending"}, {"Integrated"}):
                 raise ValueError("Only a complete Pending submission or an Integrated submission can be validated.")
             from_status = next(iter(statuses))
+            if from_status == "Pending" and snapshot_sha256 is not None:
+                if expected_row_ids != {int(row["id"]) for row in rows}:
+                    raise ValueError("The submission files changed during review. Reopen the review.")
+                if any(row["designer"] == int(checker) and not row["nexus_branch_id"] for row in rows):
+                    raise PermissionError("A different reviewer must validate a Master submission.")
+                latest = conn.execute("""
+                    SELECT manifest_sha256 FROM cad_commit_snapshots
+                    WHERE project_id=? AND commit_id=? ORDER BY generation DESC LIMIT 1
+                """, (int(project_id), str(commit_id))).fetchone()
+                if not latest or latest["manifest_sha256"] != snapshot_sha256:
+                    raise ValueError("The submission snapshot changed during review. Reopen the review.")
+                missing = self._missing_review_files(conn, project_id, commit_id)
+                if missing:
+                    raise ValueError("Include the remaining files from the returned review: " + ", ".join(missing))
+                conn.execute("""
+                    INSERT INTO cad_review_rounds(project_id,commit_id,review_id,validated_snapshot_sha256)
+                    VALUES(?,?,?,?)
+                    ON CONFLICT(project_id,commit_id) DO UPDATE SET validated_snapshot_sha256=excluded.validated_snapshot_sha256
+                """, (int(project_id), str(commit_id), str(commit_id), snapshot_sha256))
             cur = conn.execute("""
                 UPDATE commits SET status='Validated',checked_by=?
                 WHERE commit_id=? AND project_id=? AND status=?
@@ -956,6 +1021,167 @@ class CommitRepository:
             if cur.rowcount != len(rows):
                 raise ValueError("The submission changed while validation was being processed; refresh and retry.")
             return True
+
+    @staticmethod
+    def _missing_review_files(conn, project_id, commit_id):
+        return [str(row[0]) for row in conn.execute("""
+            SELECT DISTINCT lower(COALESCE(NULLIF(old.base_file_name,''), old.filename))
+            FROM cad_review_rounds r JOIN commits old
+              ON old.project_id=r.project_id AND old.commit_id=r.previous_commit_id
+            WHERE r.project_id=? AND r.commit_id=? AND NOT EXISTS (
+                SELECT 1 FROM commits new WHERE new.project_id=r.project_id AND new.commit_id=r.commit_id
+                  AND (new.cad_document_id=old.cad_document_id
+                       OR ((new.cad_document_id IS NULL OR old.cad_document_id IS NULL)
+                           AND lower(COALESCE(NULLIF(new.base_file_name,''),new.filename))=
+                               lower(COALESCE(NULLIF(old.base_file_name,''),old.filename))))
+            )
+            ORDER BY 1
+        """, (int(project_id), str(commit_id))).fetchall()]
+
+    def review_rework_for_files(self, project_id, designer_id, base_names=(), cad_document_ids=()):
+        cad_ids = {int(value) for value in cad_document_ids}
+        if not base_names and not cad_ids:
+            return None
+        with self.get_conn() as conn:
+            names = {str(name).casefold() for name in base_names}
+            rows = conn.execute("""
+                SELECT DISTINCT c.commit_id, c.cad_document_id, lower(c.base_file_name) AS base_name,
+                       c.status, r.commit_id AS correction_id,
+                       (SELECT MIN(new.status) FROM commits new
+                        WHERE new.project_id=r.project_id AND new.commit_id=r.commit_id) AS correction_status
+                FROM commits c LEFT JOIN cad_review_rounds r
+                  ON r.project_id=c.project_id AND r.previous_commit_id=c.commit_id
+                WHERE c.project_id=? AND c.designer=?
+                  AND c.status IN ('Changes Requested','Superseded')
+            """, (int(project_id), int(designer_id))).fetchall()
+        candidates = {
+            row["commit_id"]: dict(row) for row in rows
+            if (row["base_name"] in names or row["cad_document_id"] in cad_ids) and (
+                row["status"] == "Changes Requested"
+                or row["correction_status"] in {"Pending", "Validated"}
+            )
+        }
+        # In a later return the latest correction supersedes its own predecessor.
+        for row in list(candidates.values()):
+            if row["correction_id"] in candidates:
+                candidates.pop(row["commit_id"], None)
+        if len(candidates) > 1:
+            raise ValueError("The selected files belong to different returned reviews. Submit each review separately.")
+        return next(iter(candidates.values()), None)
+
+    def return_submission_to_development(self, project_id, commit_id, reviewer, reason, expected_snapshot=None):
+        reason = str(reason or "").strip()
+        if not reason:
+            raise ValueError("Enter a comment explaining what the designer should fix.")
+        key = (int(project_id), str(commit_id))
+        with self.get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute("""
+                SELECT status,designer,nexus_branch_id FROM commits WHERE project_id=? AND commit_id=?
+            """, key).fetchall()
+            statuses = {row["status"] for row in rows}
+            if statuses not in ({"Pending"}, {"Validated"}) or any(row["nexus_branch_id"] for row in rows):
+                raise ValueError("Only a complete Master submission in review can be returned.")
+            if any(row["designer"] == int(reviewer) for row in rows):
+                raise PermissionError("Only a reviewer can return this submission to the designer.")
+            if expected_snapshot is not None:
+                latest = conn.execute("""
+                    SELECT manifest_sha256 FROM cad_commit_snapshots
+                    WHERE project_id=? AND commit_id=? ORDER BY generation DESC LIMIT 1
+                """, key).fetchone()
+                if not latest or latest[0] != expected_snapshot:
+                    raise ValueError("The submission changed. Reopen the review before returning it.")
+            if self._missing_review_files(conn, project_id, commit_id):
+                raise ValueError("The designer is still assembling this correction. It can be returned after all its files are submitted.")
+            if conn.execute("""
+                SELECT 1 FROM cad_submission_approvals WHERE project_id=? AND commit_id=?
+                  AND status NOT IN ('REJECTED','WITHDRAWN')
+            """, key).fetchone():
+                raise ValueError("Master approval has already started. Resume that approval before changing this submission.")
+            status = next(iter(statuses))
+            conn.execute("""
+                INSERT OR IGNORE INTO cad_review_rounds(project_id,commit_id,review_id) VALUES(?,?,?)
+            """, (*key, str(commit_id)))
+            conn.execute("""
+                UPDATE commits SET status='Changes Requested',checked_by=NULL WHERE project_id=? AND commit_id=?
+            """, key)
+            conn.execute("""
+                UPDATE cad_review_rounds SET validated_snapshot_sha256=NULL WHERE project_id=? AND commit_id=?
+            """, key)
+            conn.execute("""
+                INSERT INTO cad_submission_lifecycle_events
+                    (project_id,commit_id,actor_user_id,from_status,to_status,reason)
+                VALUES(?,?,?,?,'Changes Requested',?)
+            """, (*key, int(reviewer), status, reason[:2000]))
+        return {"project_id": key[0], "commit_id": key[1], "designer_id": rows[0]["designer"],
+                "from_status": status, "status": "Changes Requested", "reason": reason[:2000]}
+
+    def link_review_resubmission(self, project_id, previous_id, commit_id, designer_id, actor_id):
+        with self.get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            previous = conn.execute("""
+                SELECT review_id,round_number FROM cad_review_rounds
+                WHERE project_id=? AND commit_id=?
+            """, (int(project_id), str(previous_id))).fetchone()
+            for logical_id, expected in ((previous_id, "Changes Requested"), (commit_id, "Pending")):
+                rows = conn.execute("""
+                    SELECT status,designer,nexus_branch_id FROM commits WHERE project_id=? AND commit_id=?
+                """, (int(project_id), str(logical_id))).fetchall()
+                if not rows or any(
+                    row["status"] != expected or row["designer"] != int(designer_id) or row["nexus_branch_id"]
+                    for row in rows
+                ):
+                    raise ValueError("The returned review changed or the correction is routed to a branch. Refresh and retry.")
+            if not previous:
+                raise ValueError("The returned review was not found.")
+            conn.execute("""
+                INSERT INTO cad_review_rounds(project_id,commit_id,review_id,previous_commit_id,round_number)
+                VALUES(?,?,?,?,?)
+            """, (int(project_id), str(commit_id), previous["review_id"], str(previous_id), previous["round_number"] + 1))
+            conn.execute("""
+                UPDATE commits SET status='Superseded' WHERE project_id=? AND commit_id=?
+            """, (int(project_id), str(previous_id)))
+            if conn.execute("""
+                SELECT 1 FROM sqlite_master WHERE type='table' AND name='issue_commit_links'
+            """).fetchone():
+                conn.execute("""
+                    INSERT OR IGNORE INTO issue_commit_links
+                        (issue_id, commit_id, resolution_comment, linked_by, relation_type)
+                    SELECT l.issue_id, ?, l.resolution_comment, ?, l.relation_type
+                    FROM issue_commit_links l JOIN issues i ON i.id=l.issue_id
+                    WHERE l.commit_id=? AND i.project_id=? AND COALESCE(i.archived,0)=0
+                """, (str(commit_id), int(actor_id), str(previous_id), int(project_id)))
+            conn.execute("""
+                INSERT INTO cad_submission_lifecycle_events
+                    (project_id,commit_id,actor_user_id,from_status,to_status,reason)
+                VALUES(?,?,?,'Changes Requested','Superseded',?)
+            """, (int(project_id), str(previous_id), int(actor_id), f"Resubmitted as {commit_id}"))
+
+    def has_review_predecessor(self, project_id, commit_ids):
+        ids = {str(value) for value in commit_ids if value}
+        if not ids:
+            return False
+        with self.get_conn() as conn:
+            return any(row[0] in ids for row in conn.execute("""
+                SELECT commit_id FROM cad_review_rounds WHERE project_id=? AND previous_commit_id IS NOT NULL
+            """, (int(project_id),)))
+
+    def get_review_rounds(self, project_id, commit_id):
+        with self.get_conn() as conn:
+            rows = conn.execute("""
+                SELECT r.commit_id,r.review_id,r.round_number,r.previous_commit_id,
+                       (SELECT c.status FROM commits c WHERE c.project_id=r.project_id
+                        AND c.commit_id=r.commit_id LIMIT 1) AS status,
+                       (SELECT reason FROM cad_submission_lifecycle_events e
+                        WHERE e.project_id=r.project_id AND e.commit_id=r.commit_id
+                          AND e.to_status='Changes Requested' ORDER BY e.id DESC LIMIT 1) AS reviewer_comment
+                FROM cad_review_rounds r
+                WHERE r.project_id=? AND r.review_id=(
+                    SELECT review_id FROM cad_review_rounds WHERE project_id=? AND commit_id=?
+                )
+                ORDER BY r.round_number
+            """, (int(project_id), int(project_id), str(commit_id))).fetchall()
+            return [dict(row) for row in rows], self._missing_review_files(conn, project_id, commit_id)
 
     def withdraw_cad_submission(self, commit_id, project_id, actor_user_id, reason=""):
         """Withdraw a submitter-owned Pending/Validated group without deleting its files."""
@@ -984,8 +1210,8 @@ class CommitRepository:
                 SELECT approval_id,status FROM cad_submission_approvals
                 WHERE project_id=? AND commit_id=? ORDER BY rowid DESC LIMIT 1
             """, (project_id, logical_id)).fetchone()
-            if journal and str(journal["status"] or "").upper() == "COMPLETED":
-                raise ValueError("An approved submission cannot be withdrawn.")
+            if journal and str(journal["status"] or "").upper() not in {"REJECTED", "WITHDRAWN"}:
+                raise ValueError("Master approval has already started. The submission cannot be withdrawn.")
 
             cur = conn.execute("""
                 UPDATE commits SET status='Withdrawn'

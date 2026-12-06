@@ -24,6 +24,21 @@ public class NexusApiClient {
         return MiniJson.array(request("GET", "/checkin/designers", null).get("designers"));
     }
 
+    public List<Object> pendingCommits() throws Exception {
+        return MiniJson.array(request("GET", "/commits/pending", null).get("commits"));
+    }
+
+    public Map<String, Object> openPendingCommit(
+        Map<String, Object> commit, List<String> files, String workspaceId
+    ) throws Exception {
+        Map<String, Object> body = new LinkedHashMap<String, Object>();
+        body.put("commit_id", commit.get("commit_id"));
+        body.put("project_id", commit.get("project_id"));
+        body.put("workspace_id", workspaceId);
+        body.put("files", files);
+        return request("POST", "/commits/pending/retrieve", body);
+    }
+
     public Map<String, Object> delegatedCheckin(
         String designer, List<String> paths, String note
     ) throws Exception {
@@ -82,6 +97,10 @@ public class NexusApiClient {
 
     public Map<String, Object> cadStatus(int cadId) throws Exception {
         return MiniJson.object(request("GET", "/cad/" + cadId, null).get("cad"));
+    }
+
+    public Map<String, Object> drawingCheckReference(int cadId) throws Exception {
+        return request("GET", "/cad/" + cadId + "/drawing-check-reference", null);
     }
 
     public Map<String, Object> cadHistory(int cadId) throws Exception {

@@ -1,21 +1,25 @@
 @echo off
-setlocal
+setlocal DisableDelayedExpansion
 
-set "JDK_HOME=C:\Program Files\Java\jdk1.7.0_80"
-set "PFC_JAR=C:\Program Files\PTC\Creo 3.0\M020\Common Files\text\java\pfc.jar"
+call "%~dp0load_paths.bat"
+if errorlevel 1 exit /b 1
+set "JDK_HOME=%NEXUS_JAVA_HOME%"
+set "PFC_JAR=%NEXUS_JLINK_PFC_JAR%"
 set "SOURCE=%~dp0src"
-set "OUTPUT=%~dp0classes"
+set "OUTPUT=%NEXUS_JLINK_CLASSES%"
 set "DIST=%~dp0dist"
 
 if not exist "%JDK_HOME%\bin\javac.exe" (
     echo ERROR: Java 7 javac.exe was not found at:
-    echo %JDK_HOME%\bin\javac.exe
+    echo   "%JDK_HOME%\bin\javac.exe"
+    echo Check NEXUS_JAVA_HOME in "%NEXUS_JLINK_CONFIG%".
     exit /b 1
 )
 
 if not exist "%PFC_JAR%" (
     echo ERROR: Creo 3.0 J-Link pfc.jar was not found at:
-    echo %PFC_JAR%
+    echo   "%PFC_JAR%"
+    echo Check NEXUS_CREO_ROOT in "%NEXUS_JLINK_CONFIG%".
     exit /b 1
 )
 
@@ -31,7 +35,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-"%JDK_HOME%\bin\java.exe" -cp "%OUTPUT%" GenerateNexusIcons "%~dp0text\usascii\resource"
+"%JDK_HOME%\bin\java.exe" -cp "%OUTPUT%" GenerateNexusIcons "%NEXUS_JLINK_TEXT%\usascii\resource"
 if errorlevel 1 (
     echo ERROR: Nexus ribbon icon generation failed.
     exit /b 1
@@ -47,8 +51,12 @@ if errorlevel 1 (
     "%SOURCE%\NexusBalloonCharacteristic.java" ^
     "%SOURCE%\NexusBalloonLayout.java" ^
     "%SOURCE%\NexusDrawingExtractor.java" ^
+    "%SOURCE%\NexusDrawingCheck.java" ^
+    "%SOURCE%\NexusDrawingCheckSettings.java" ^
+    "%SOURCE%\NexusDrawingMetadata.java" ^
     "%SOURCE%\NexusBalloonReviewDialog.java" ^
     "%SOURCE%\NexusBallooningService.java" ^
+    "%SOURCE%\NexusBalloonEdits.java" ^
     "%SOURCE%\NexusEditGuard.java" ^
     "%SOURCE%\NexusModelMutationGuard.java" ^
     "%SOURCE%\NexusFeatureMutationGuard.java" ^

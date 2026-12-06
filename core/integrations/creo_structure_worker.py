@@ -20,6 +20,21 @@ _SCAN_LOCK = threading.Lock()
 _INTEGRATION = Path(__file__).resolve().parents[2] / "integrations" / "creo_jlink"
 
 
+def _machine_paths():
+    path = Path(os.environ.get("NEXUS_JLINK_CONFIG") or _INTEGRATION / "machine-paths.conf")
+    values = {}
+    try:
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            key, separator, value = line.partition("=")
+            if separator:
+                values.setdefault(key.strip().upper(), value.strip())
+    except OSError as error:
+        raise ValueError("Could not read the J-Link machine settings at " + str(path)) from error
+    return path, values
+
+
 def _native_path(path):
     """Creo 3's native launcher has inconsistent support for quoted long paths."""
     buffer = ctypes.create_unicode_buffer(32768)
@@ -128,8 +143,19 @@ class _ProcessJob:
 
 class CreoStructureWorker:
     def __init__(self):
-        common = Path(os.environ.get("NEXUS_CREO_COMMON", r"C:\Program Files\PTC\Creo 3.0\M020\Common Files"))
-        jdk = Path(os.environ.get("NEXUS_JAVA_HOME", r"C:\Program Files\Java\jdk1.7.0_80"))
+        config_path, settings = _machine_paths()
+        jdk_home = os.environ.get("NEXUS_JAVA_HOME") or settings.get("NEXUS_JAVA_HOME")
+        if not jdk_home:
+            raise ValueError("Set NEXUS_JAVA_HOME in " + str(config_path))
+        jdk = Path(jdk_home)
+        common_override = os.environ.get("NEXUS_CREO_COMMON")
+        if common_override:
+            common = Path(common_override)
+        else:
+            creo_root = os.environ.get("NEXUS_CREO_ROOT") or settings.get("NEXUS_CREO_ROOT")
+            if not creo_root:
+                raise ValueError("Set NEXUS_CREO_ROOT in " + str(config_path))
+            common = Path(creo_root) / "Common Files"
         self.java = jdk / "bin" / "java.exe"
         self.javac = jdk / "bin" / "javac.exe"
         self.jar = common / "text" / "java" / "pfcasync.jar"

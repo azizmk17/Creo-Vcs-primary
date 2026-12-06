@@ -72,6 +72,8 @@ _STATUS_STYLES = {
     "validated":  {"icon": "[VAL]", "color": "#2563eb", "bg": "#dbeafe", "label": "Validated"},
     "rejected":   {"icon": "[NO]", "color": "#b42318", "bg": "#fee4e2", "label": "Rejected"},
     "withdrawn":  {"icon": "[OUT]", "color": "#6b7280", "bg": "#f3f4f6", "label": "Withdrawn"},
+    "changes requested": {"icon": "[FIX]", "color": "#a84b16", "bg": "#ffedd5", "label": "Changes Requested"},
+    "superseded": {"icon": "[OLD]", "color": "#6b7280", "bg": "#f3f4f6", "label": "Superseded"},
     "pending":    {"icon": "[PEND]", "color": "#ca8a04", "bg": "#fef9c3", "label": "Pending"},
     "integrated": {"icon": "[INT]", "color": "#6b7280", "bg": "#f3f4f6", "label": "Integrated"},
     "branched":   {"icon": "[BR]", "color": "#2563eb", "bg": "#dbeafe", "label": "Branched"},
@@ -1453,7 +1455,7 @@ class CommitPage(QWidget):
 
         self.history_status_filter = QComboBox()
         self.history_status_filter.addItems([
-            "All", "Pending", "Validated", "Approved", "Rejected", "Withdrawn", "Pushed",
+            "All", "Pending", "Changes Requested", "Superseded", "Validated", "Approved", "Rejected", "Withdrawn", "Pushed",
             "Integrated", "Released", "Reverted", "WIP",
         ])
         self.history_status_filter.setFixedWidth(110)
@@ -2108,6 +2110,7 @@ class CommitPage(QWidget):
         return {
             "pending": 10,
             "validated": 20,
+            "changes requested": 25,
             "approved": 30,
             "pushed": 30,
             "released": 30,
@@ -3007,6 +3010,18 @@ class CommitPage(QWidget):
             group.get("commit_id") or "",
             group.get("project_id"),
         )
+        group = dict(group, status=group_details.get("status") or group.get("status"))
+        status_key = str(group.get("status") or "").casefold()
+        group["approval_needs_retry"] = bool(group_details.get("approval_needs_retry"))
+        review_snapshot = group_details.get("review_snapshot_sha256")
+        review_rounds = group_details.get("review_rounds") or []
+        missing_review_files = group_details.get("missing_review_files") or []
+        is_correction = any(
+            row.get("commit_id") == group.get("commit_id") and row.get("previous_commit_id")
+            for row in review_rounds
+        )
+        is_branch = any(row.get("nexus_branch_id") for row in group_details.get("files") or [])
+        active_project = group.get("project_id") == self.session.project_id
         screen = QApplication.primaryScreen().availableGeometry()
         max_w = int(screen.width() * 0.85)
         max_h = int(screen.height() * 0.85)
@@ -3067,6 +3082,8 @@ class CommitPage(QWidget):
         hl.addLayout(left_info, 1)
 
         status_text = group.get("status", "Pending")
+        if status_key == "pending":
+            status_text = "Correction in Progress" if missing_review_files else "In Review"
         status_badge = QLabel(f"  {str(status_text).upper()}  ")
         status_badge.setStyleSheet("""
             background: #eef1f3; color: #26313c;
@@ -3088,6 +3105,23 @@ class CommitPage(QWidget):
         main.addLayout(cards_row)
 
         lifecycle_events = group_details.get("lifecycle_events") or []
+        if review_rounds:
+            history = QLabel()
+            history.setTextFormat(Qt.PlainText)
+            history.setWordWrap(True)
+            history.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            lines = [f"Review {review_rounds[0]['review_id']}"]
+            for entry in review_rounds:
+                lines.append(f"Round {entry['round_number']} · {entry['commit_id']} · {entry['status']}")
+                if entry.get("reviewer_comment"):
+                    lines.append(entry["reviewer_comment"])
+            history.setText("\n".join(lines))
+            main.addWidget(history)
+        if missing_review_files:
+            missing = QLabel("Include these files before validation: " + ", ".join(missing_review_files))
+            missing.setTextFormat(Qt.PlainText)
+            missing.setWordWrap(True)
+            main.addWidget(missing)
         if lifecycle_events:
             latest_event = lifecycle_events[-1]
             event_text = (
@@ -3095,6 +3129,7 @@ class CommitPage(QWidget):
                 f"{latest_event.get('reason') or 'No reviewer note'}"
             )
             review_note = QLabel(event_text)
+            review_note.setTextFormat(Qt.PlainText)
             review_note.setWordWrap(True)
             review_note.setTextInteractionFlags(Qt.TextSelectableByMouse)
             review_note.setStyleSheet(
@@ -3114,9 +3149,25 @@ class CommitPage(QWidget):
         parts_list.setMaximumHeight(180)
         for i, part in enumerate(group.get("parts", [])):
             item = QListWidgetItem(f"  {_file_icon(part)}  {part}")
+            item.setData(Qt.UserRole, part)
             if i % 2 == 0:
                 item.setBackground(QColor("#F8FAFC"))
             parts_list.addItem(item)
+        review_copy = None
+
+        def open_review_copy(item=None):
+            nonlocal review_copy
+            try:
+                if review_copy is None:
+                    review_copy = self.commit_service.prepare_cad_review_copy(
+                        group["commit_id"], group["project_id"], review_snapshot,
+                    )
+                filename = os.path.basename(str(item.data(Qt.UserRole))) if item is not None else ""
+                safe_startfile(os.path.join(review_copy, filename) if filename else review_copy)
+            except Exception as exc:
+                QMessageBox.warning(dialog, "Cannot Open Review Files", str(exc))
+
+        parts_list.itemDoubleClicked.connect(open_review_copy)
         main.addWidget(parts_list)
 
         related_issues = group.get("related_issues") or []
@@ -3167,19 +3218,19 @@ class CommitPage(QWidget):
                 item = issue_checks.item(index)
                 target = confirmed if item.checkState() == Qt.Checked else rejected
                 target.append(int(item.data(Qt.UserRole)))
-            success = self.validate_commit(group, confirmed, rejected)
+            success = self.validate_commit(group, confirmed, rejected, expected_snapshot_sha256=review_snapshot)
             if success:
                 group['status'] = 'Validated'
                 status_badge.setText("  VALIDATED  ")
                 validate_btn.setEnabled(False)
-                push_btn.setEnabled(self.perm.can("merge"))
+                push_btn.setEnabled(self.perm.can("merge") and active_project and not is_branch)
                 push_btn.setToolTip("Approve and publish this validated submission to master")
                 self.load_pending_commits()
                 QMessageBox.information(self, "Validated",
                     f"Commit '{group.get('title')}' validated.")
 
         def handle_push():
-            actions = [withdraw_btn, reject_btn, validate_btn, push_btn, push_branch_btn]
+            actions = [withdraw_btn, return_btn, validate_btn, push_btn, push_branch_btn]
             enabled = [button.isEnabled() for button in actions]
             def restore_actions():
                 for button, was_enabled in zip(actions, enabled):
@@ -3249,21 +3300,21 @@ class CommitPage(QWidget):
             except Exception as exc:
                 QMessageBox.critical(dialog, "Withdrawal Failed", str(exc))
 
-        def handle_reject():
+        def handle_return():
             reason, accepted = QInputDialog.getMultiLineText(
                 dialog,
-                "Reject CAD Submission",
-                "Rejection reason (required):",
+                "Return to Development",
+                "What should the designer fix?",
             )
             reason = str(reason or "").strip()
             if not accepted:
                 return
             if not reason:
-                QMessageBox.warning(dialog, "Reason Required", "Enter a reason before rejecting this submission.")
+                QMessageBox.warning(dialog, "Comment Required", "Enter a comment explaining what to fix.")
                 return
             try:
-                self.commit_service.reject_cad_submission(
-                    str(group.get("commit_id") or ""), reason
+                self.commit_service.return_submission_to_development(
+                    str(group.get("commit_id") or ""), reason, expected_snapshot=review_snapshot,
                 )
                 self.load_pending_commits()
                 self.load_commit_history()
@@ -3271,12 +3322,12 @@ class CommitPage(QWidget):
                 self.selected_card = None
                 QMessageBox.information(
                     dialog,
-                    "Submission Rejected",
-                    "The submission was rejected. Its files and CAD/Item checkouts were retained.",
+                    "Returned to Development",
+                    "The designer can see your comment in the Routing Queue and check in a correction.",
                 )
                 dialog.accept()
             except Exception as exc:
-                QMessageBox.critical(dialog, "Rejection Failed", str(exc))
+                QMessageBox.critical(dialog, "Could Not Return Submission", str(exc))
 
         withdraw_btn = QPushButton("Withdraw")
         withdraw_btn.setObjectName("danger")
@@ -3291,19 +3342,18 @@ class CommitPage(QWidget):
             can_withdraw = False
         withdraw_btn.setVisible(can_withdraw)
 
-        reject_btn = QPushButton("Reject")
-        reject_btn.setObjectName("danger")
-        reject_btn.setCursor(Qt.PointingHandCursor)
-        reject_btn.clicked.connect(handle_reject)
+        return_btn = QPushButton("Return to Development")
+        return_btn.setObjectName("danger")
+        return_btn.setCursor(Qt.PointingHandCursor)
+        return_btn.clicked.connect(handle_return)
         try:
             is_submitter = int(group.get("designer") or 0) == int(self.session.user_id)
         except (TypeError, ValueError):
             is_submitter = False
-        reject_btn.setVisible(
-            str(group.get("status") or "").casefold() == "validated"
-            and not is_submitter
+        return_btn.setVisible(
+            active_project and status_key in {"pending", "validated"}
+            and not is_submitter and not is_branch and not missing_review_files and self.perm.can("validate")
         )
-        reject_btn.setEnabled(self.perm.can("merge"))
 
         validate_btn = QPushButton("Validate")
         validate_btn.setObjectName("neutral")
@@ -3311,18 +3361,20 @@ class CommitPage(QWidget):
         validate_btn.clicked.connect(handle_validate)
         validate_btn.setEnabled(
             self.perm.can("validate")
-            and str(group.get("status") or "").casefold() in {"pending", "integrated"}
+            and active_project and status_key in {"pending", "integrated"}
+            and not missing_review_files
+            and (not is_submitter or is_branch or status_key == "integrated")
         )
 
-        push_btn = QPushButton("Push to Master")
+        push_btn = QPushButton("Retry Master Push" if group["approval_needs_retry"] else "Push to Master")
         push_btn.setObjectName("primary")
         push_btn.setCursor(Qt.PointingHandCursor)
         push_btn.clicked.connect(handle_push)
         push_btn.setEnabled(
-            self.perm.can("merge")
-            and str(group.get("status") or "").casefold() in {"pending", "validated"}
+            self.perm.can("merge") and active_project and not is_branch
+            and (status_key == "validated" or group["approval_needs_retry"])
         )
-        push_btn.setToolTip("Publish Pending work as Under development, or approve a Validated submission")
+        push_btn.setToolTip("Publish the validated submission to Master and complete its checkouts")
 
         branch_target_combo = QComboBox()
         branch_target_combo.addItem("Select branch…", None)
@@ -3355,21 +3407,24 @@ class CommitPage(QWidget):
         push_branch_btn.clicked.connect(handle_push_to_branch)
         push_branch_btn.setEnabled(
             self.perm.can("commit") and branch_target_combo.count() > 1
-            and str(group.get("status") or "").casefold() in {"pending", "validated"}
+            and not is_correction and active_project and status_key in {"pending", "validated"}
         )
 
         close_btn = QPushButton("Close")
         close_btn.setObjectName("neutral")
         close_btn.setCursor(Qt.PointingHandCursor)
         close_btn.clicked.connect(dialog.reject)
-        for action_button in (withdraw_btn, reject_btn, validate_btn, push_btn, push_branch_btn):
+        open_review_btn = QPushButton("Open Review Folder")
+        open_review_btn.clicked.connect(lambda _checked=False: open_review_copy())
+        for action_button in (withdraw_btn, return_btn, validate_btn, push_btn, push_branch_btn, open_review_btn):
             action_button.setAutoDefault(False)
         close_btn.setDefault(True)
 
         btn_layout.addStretch()
         btn_layout.addWidget(close_btn)
+        btn_layout.addWidget(open_review_btn)
         btn_layout.addWidget(withdraw_btn)
-        btn_layout.addWidget(reject_btn)
+        btn_layout.addWidget(return_btn)
         btn_layout.addWidget(validate_btn)
         btn_layout.addWidget(branch_target_combo)
         btn_layout.addWidget(push_branch_btn)
@@ -4187,13 +4242,14 @@ class CommitPage(QWidget):
     #  WORKFLOW ACTIONS
     # ═══════════════════════════════════════════════════════════════════
 
-    def validate_commit(self, group, confirmed_issue_ids=None, rejected_issue_ids=None):
+    def validate_commit(self, group, confirmed_issue_ids=None, rejected_issue_ids=None, expected_snapshot_sha256=None):
         try:
             self.commit_service.validate_commit(
                 group["commit_id"],
                 project_id=group.get("project_id"),
                 confirmed_issue_ids=confirmed_issue_ids,
                 rejected_issue_ids=rejected_issue_ids,
+                expected_snapshot_sha256=expected_snapshot_sha256,
             )
             self.load_pending_commits()
             self._refresh_issue_views()
@@ -4214,24 +4270,11 @@ class CommitPage(QWidget):
                 "Switch to that project to push/merge it.",
             )
             return
-        under_development = str(group.get("status") or "").casefold() == "pending"
-        if under_development:
-            warning = QMessageBox(self)
-            warning.setIcon(QMessageBox.Warning)
-            warning.setWindowTitle("Push Without Validation")
-            warning.setText("This commit has not been validated. Push it to master anyway?")
-            warning.setInformativeText(
-                "The commit will leave the pending queue and be recorded as Integrated into master, "
-                "with its BOM state still Under development. Existing validated PDF/STEP files "
-                "will keep their previous source version."
-            )
-            warning.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
-            warning.setDefaultButton(QMessageBox.Cancel)
-            warning.setEscapeButton(QMessageBox.Cancel)
-            if warning.exec_() != QMessageBox.Yes:
-                return
+        if str(group.get("status") or "").casefold() != "validated" and not group.get("approval_needs_retry"):
+            QMessageBox.warning(self, "Cannot Push", "A validator must validate the submission before Push to Master.")
+            return
         approval_message = ""
-        if not under_development and bool(getattr(self.session, "is_admin", False)):
+        if bool(getattr(self.session, "is_admin", False)):
             approval_message, accepted = QInputDialog.getMultiLineText(
                 self,
                 "Administrator Approval",
@@ -4248,35 +4291,28 @@ class CommitPage(QWidget):
                 )
                 return
         def do_push():
-            if under_development:
-                merge_result = self.commit_service.push_unvalidated_to_master(group["commit_id"])
-            else:
-                merge_result = self.merge_service.excute_merge_by_commit_id(
-                    group["commit_id"], approval_message
-                )
+            merge_result = self.merge_service.excute_merge_by_commit_id(
+                group["commit_id"], approval_message
+            )
             if isinstance(merge_result, dict):
                 affected_part_ids = merge_result.get("affected_part_ids") or []
                 affected_cad_document_ids = merge_result.get("affected_cad_document_ids") or []
             else:
                 affected_part_ids = merge_result or []
                 affected_cad_document_ids = []
-            if not under_development:
-                try:
-                    self.commit_service.emit_project_event(
-                        "commit.merged",
-                        entity_type="COMMIT",
-                        entity_id=str(group.get("commit_id") or ""),
-                        payload={
-                            "commit_id": str(group.get("commit_id") or ""),
-                            "item_ids": [int(value) for value in affected_part_ids if value is not None],
-                            "cad_document_ids": [int(value) for value in affected_cad_document_ids if value is not None],
-                            "status": "Approved",
-                            "native_state": "Validated",
-                        },
-                        project_id=group.get("project_id") or self.session.project_id,
-                    )
-                except Exception:
-                    pass
+            self.commit_service.emit_project_event(
+                "commit.merged",
+                entity_type="COMMIT",
+                entity_id=str(group.get("commit_id") or ""),
+                payload={
+                    "commit_id": str(group.get("commit_id") or ""),
+                    "item_ids": [int(value) for value in affected_part_ids if value is not None],
+                    "cad_document_ids": [int(value) for value in affected_cad_document_ids if value is not None],
+                    "status": "Approved",
+                    "native_state": "Validated",
+                },
+                project_id=group.get("project_id") or self.session.project_id,
+            )
             return {
                 "affected_part_ids": affected_part_ids,
                 "affected_cad_document_ids": affected_cad_document_ids,
@@ -4296,10 +4332,9 @@ class CommitPage(QWidget):
                     lambda: self._set_pending_commit_groups(result.get("pending") or []),
                     lambda: self.load_commit_history(reset=True),
                 ] + ([on_success] if on_success else []),
-                "popup": (lambda: QMessageBox.information(self, "Pushed to Master",
-                    "The commit is integrated into master and its committed CAD files and Items are checked in. The BOM remains Under development; it is not validated."))
-                    if under_development else (lambda: QMessageBox.information(
-                        self, "Pushed to Master", "The approved commit was published to Master. Its committed CAD files and Items are checked in.")),
+                "popup": lambda: QMessageBox.information(
+                    self, "Pushed to Master", "The approved commit was published to Master. Its committed CAD files and Items are checked in."
+                ),
             }
 
         def on_push_error(exc):
