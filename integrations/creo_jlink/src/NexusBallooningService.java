@@ -35,7 +35,10 @@ public final class NexusBallooningService {
             return;
         }
         Model2D drawing = (Model2D) active;
-        JTextField symbol = new JTextField(System.getenv("NEXUS_BALLOON_SYMBOL"), 28);
+        NexusDrawingCheckSettings savedSettings = NexusDrawingCheckSettings.load();
+        String lastSymbol = savedSettings.value("balloon.symbolFile");
+        JTextField symbol = new JTextField(lastSymbol == null ? System.getenv("NEXUS_BALLOON_SYMBOL") : lastSymbol, 28);
+        String previousSymbol = symbol.getText();
         JTextField start = new JTextField("1", 5);
         JTextField step = new JTextField("1", 5);
         JTextField digits = new JTextField("1", 5);
@@ -72,10 +75,14 @@ public final class NexusBallooningService {
             JOptionPane pane = new JOptionPane(panel, JOptionPane.PLAIN_MESSAGE, 0, null,
                 new Object[] {PLACE_FREE, PLACE_ON_OBJECT, VERTICAL, HORIZONTAL, ANALYSIS, "Close"}, PLACE_FREE);
             Object action = NexusDialogs.show(pane, TITLE);
+            if (!previousSymbol.equals(symbol.getText())) {
+                rememberSymbol(savedSettings, symbol.getText());
+                previousSymbol = symbol.getText();
+            }
             boolean place = PLACE_FREE.equals(action) || PLACE_ON_OBJECT.equals(action);
             if (!place && !VERTICAL.equals(action) && !HORIZONTAL.equals(action) && !ANALYSIS.equals(action)) return;
             if (ANALYSIS.equals(action)) {
-                NexusBalloonReviewDialog.show(NexusDrawingExtractor.extract(drawing));
+                NexusBalloonReviewDialog.show(NexusDrawingExtractor.extract(drawing, savedSettings));
                 continue;
             }
             int sheet = drawing.GetCurrentSheetNumber();
@@ -106,6 +113,19 @@ public final class NexusBallooningService {
             } catch (IllegalArgumentException error) {
                 NexusDialogs.warning(error.getMessage(), TITLE);
             }
+        }
+    }
+
+    private static void rememberSymbol(NexusDrawingCheckSettings settings, String value) throws Exception {
+        String path;
+        try {
+            path = value.trim().isEmpty() ? "" : symbolFile(value).getPath();
+        } catch (IllegalArgumentException invalid) {
+            return;
+        }
+        if (!path.equals(settings.value("balloon.symbolFile"))) {
+            settings.put("balloon.symbolFile", path);
+            settings.save();
         }
     }
 

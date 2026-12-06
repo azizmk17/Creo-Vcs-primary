@@ -85,7 +85,7 @@ final class NexusDrawingMetadata {
         return new NexusDrawingMetadata(empty, reason, "", "", local, local);
     }
 
-    private static String localDrawingScope(Model2D drawing) {
+    static String localDrawingScope(Model2D drawing) {
         if (drawing == null) return "";
         try {
             String origin = drawing.GetOrigin();

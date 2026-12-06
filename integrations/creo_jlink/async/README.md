@@ -27,15 +27,11 @@ auxiliary application or a Toolkit DLL. Do not add it to `protk.dat` or mix its
 classpath with `pfc.jar`. The existing interactive Nexus J-Link integration
 does not need recompiling for this feature.
 
-Defaults are Java 7u80 and Creo 3.0 M020. To select a different installed Creo
-datecode, set these variables in the environment used to launch Nexus:
-
-```powershell
-$env:NEXUS_JAVA_HOME = 'C:\Program Files\Java\jdk1.7.0_80'
-$env:NEXUS_CREO_COMMON = 'C:\Program Files\PTC\Creo 3.0\M020\Common Files'
-$env:NEXUS_CREO_START = 'C:\Program Files\PTC\Creo 3.0\M020\Parametric\bin\parametric.bat'
-$env:NEXUS_CREO_SCAN_TIMEOUT = '300'
-```
+Set the JDK and Creo datecode directory in [machine-paths.conf](../machine-paths.conf).
+For a packaged Nexus installation, `NEXUS_JLINK_CONFIG` can point to the same
+configuration file used by the interactive launcher. Existing environment
+overrides `NEXUS_CREO_COMMON`, `NEXUS_CREO_START`, and `NEXUS_CREO_SCAN_TIMEOUT`
+are still supported.
 
 Use the installation's `parametric.bat` launcher, matching `pfcasync.jar`, native libraries, and `pro_comm_msg.exe`
 from one installation. The worker checks these paths and compiles its small

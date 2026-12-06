@@ -55,7 +55,15 @@ Drawing Check Settings
 #
 #
 NexusDrawingCheckSettingsHelp
-Configure required notes, title block fields, and drawing annotation checks
+Configure drawing checks and the required validation checklist
+#
+#
+NexusDrawingValidation
+Drawing Validation
+#
+#
+NexusDrawingValidationHelp
+Inspect the active drawing and complete its checklist for delivery
 #
 #
 NexusStatus
@@ -148,6 +156,14 @@ Place sequentially numbered drawing balloons and align them to a reference
 #
 %CINexusBalloonPlacePrompt
 Click to place balloon %0s. Middle-click, right-click, or press Esc to finish.
+#
+#
+%CINexusDrawingTablePrompt
+Click inside a table on the drawing. Right-click or press Esc to cancel.
+#
+#
+%CINexusDrawingCellPrompt
+Click the table cell on the drawing. Right-click or press Esc to cancel.
 #
 #
 %CINexusBalloonObjectPrompt

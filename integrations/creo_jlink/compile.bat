@@ -53,6 +53,9 @@ if errorlevel 1 (
     "%SOURCE%\NexusDrawingExtractor.java" ^
     "%SOURCE%\NexusDrawingCheck.java" ^
     "%SOURCE%\NexusDrawingCheckSettings.java" ^
+    "%SOURCE%\NexusDrawingValidation.java" ^
+    "%SOURCE%\NexusDrawingTablePicker.java" ^
+    "%SOURCE%\NexusDrawingTitleTables.java" ^
     "%SOURCE%\NexusDrawingMetadata.java" ^
     "%SOURCE%\NexusBalloonReviewDialog.java" ^
     "%SOURCE%\NexusBallooningService.java" ^

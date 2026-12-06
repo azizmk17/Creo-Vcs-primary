@@ -296,7 +296,8 @@ Use full Windows paths without quotes or spaces around the equals sign.
   Leave it blank to use the JDK's Java executable.
 - `NEXUS_CREO_ROOT` is the Creo datecode directory containing `Common Files`
   and `Parametric`. The scripts derive the J-Link library and launcher paths from it.
-- `NEXUS_BALLOON_SYMBOL` is the default symbol path in the Ballooning window.
+- `NEXUS_BALLOON_SYMBOL` is the initial symbol path in the Ballooning window,
+  which then remembers the path entered by the user.
 
 The asynchronous scanner reads the same settings. Set the Windows environment
 variable `NEXUS_JLINK_CONFIG` to a full config file path to share one file between a

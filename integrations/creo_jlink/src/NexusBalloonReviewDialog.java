@@ -1,4 +1,6 @@
 import java.awt.BorderLayout;
+import java.awt.Color;
+import java.awt.Component;
 import java.awt.Dimension;
 import java.util.ArrayList;
 import java.util.List;
@@ -19,6 +21,7 @@ import javax.swing.event.ChangeEvent;
 import javax.swing.event.ChangeListener;
 import javax.swing.table.AbstractTableModel;
 import javax.swing.table.DefaultTableModel;
+import javax.swing.table.TableCellRenderer;
 import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
 
@@ -27,12 +30,29 @@ public final class NexusBalloonReviewDialog {
     private NexusBalloonReviewDialog() { }
 
     public static void show(NexusDrawingExtractor.Report report) {
-        final JTable table = new JTable(new CharacteristicTableModel(report.characteristics));
+        final List<NexusDrawingExtractor.Characteristic> dimensionsRead = report.characteristics;
+        final JTable table = new JTable(new CharacteristicTableModel(dimensionsRead)) {
+            private static final long serialVersionUID = 1L;
+            public Component prepareRenderer(TableCellRenderer renderer, int row, int column) {
+                Component cell = super.prepareRenderer(renderer, row, column);
+                if (!isCellSelected(row, column)) {
+                    boolean warning = dimensionsRead.get(convertRowIndexToModel(row)).balloonWarning;
+                    cell.setBackground(warning ? new Color(255, 240, 214) : getBackground());
+                    cell.setForeground(warning ? new Color(90, 54, 14) : getForeground());
+                }
+                return cell;
+            }
+        };
         table.setAutoCreateRowSorter(true);
         table.setFillsViewportHeight(true);
         table.setRowHeight(23);
+        table.getTableHeader().setToolTipText("Dimension text uses nominal values from Creo. Drawing precision and tolerances may display differently.");
         JPanel dimensions = new JPanel(new BorderLayout(6, 6));
-        dimensions.add(new JLabel(report.characteristics.size() + " dimensions. Coordinates are raw Creo values."), BorderLayout.NORTH);
+        int flagged = 0;
+        for (NexusDrawingExtractor.Characteristic dimension : dimensionsRead) if (dimension.balloonWarning) flagged++;
+        dimensions.add(new JLabel(dimensionsRead.size() + " dimensions | " + flagged + " balloon issue(s)"), BorderLayout.NORTH);
+        table.getColumnModel().getColumn(3).setPreferredWidth(220);
+        table.getColumnModel().getColumn(1).setPreferredWidth(175);
         dimensions.add(new JScrollPane(table), BorderLayout.CENTER);
         JTabbedPane tabs = new JTabbedPane();
         tabs.setPreferredSize(new Dimension(910, 410));
@@ -108,19 +128,16 @@ public final class NexusBalloonReviewDialog {
         TreeMap<Integer, List<NexusDrawingExtractor.Balloon>> numbers = new TreeMap<Integer, List<NexusDrawingExtractor.Balloon>>();
         for (NexusDrawingExtractor.Balloon balloon : report.balloons) {
             if (sheet != 0 && balloon.sheet != sheet) continue;
-            int number;
-            try {
-                if (!balloon.label.matches("[0-9]+")) throw new NumberFormatException();
-                number = Integer.parseInt(balloon.label);
-            } catch (NumberFormatException invalid) {
+            Integer number = balloon.number;
+            if (number == null) {
                 results.addRow(new Object[] {scope, "Invalid label", balloon.label.isEmpty() ? "(blank)" : balloon.label,
                     "Sheet " + balloon.sheet + ", symbol " + balloon.id});
                 continue;
             }
-            List<NexusDrawingExtractor.Balloon> instances = numbers.get(Integer.valueOf(number));
+            List<NexusDrawingExtractor.Balloon> instances = numbers.get(number);
             if (instances == null) {
                 instances = new ArrayList<NexusDrawingExtractor.Balloon>();
-                numbers.put(Integer.valueOf(number), instances);
+                numbers.put(number, instances);
             }
             instances.add(balloon);
         }
@@ -159,8 +176,8 @@ public final class NexusBalloonReviewDialog {
     private static final class CharacteristicTableModel extends AbstractTableModel {
         private static final long serialVersionUID = 1L;
         private final String[] columns = new String[] {
-            "Sheet", "View", "Owner", "Item ID", "Item type", "Characteristic",
-            "Creo text", "Raw X", "Raw Y", "Raw Z", "Coordinate status"
+            "Sheet", "Dimension text", "Balloon number(s)", "Balloon check", "Dimension kind", "View", "Owner",
+            "Item ID", "Characteristic", "Raw X", "Raw Y", "Raw Z"
         };
         private final List<NexusDrawingExtractor.Characteristic> rows;
         CharacteristicTableModel(List<NexusDrawingExtractor.Characteristic> rows) { this.rows = rows; }
@@ -170,17 +187,18 @@ public final class NexusBalloonReviewDialog {
         public Object getValueAt(int row, int column) {
             NexusDrawingExtractor.Characteristic item = rows.get(row);
             switch (column) {
-                case 0: return Integer.valueOf(item.sheetNumber);
-                case 1: return item.viewName;
-                case 2: return item.ownerName;
-                case 3: return Integer.valueOf(item.itemId);
-                case 4: return item.itemType;
-                case 5: return item.characteristicType;
-                case 6: return item.dimensionText;
-                case 7: return Double.valueOf(item.x);
-                case 8: return Double.valueOf(item.y);
-                case 9: return Double.valueOf(item.z);
-                case 10: return item.coordinateFrameVerified ? "Verified" : "UNVERIFIED";
+                case 0: return item.sheetNumber > 0 ? Integer.valueOf(item.sheetNumber) : "";
+                case 1: return item.dimensionText.replace("\n", " | ");
+                case 2: return item.balloonNumbers;
+                case 3: return item.balloonStatus;
+                case 4: return item.referenceDimension ? "Reference" : "Standard";
+                case 5: return item.viewName;
+                case 6: return item.ownerName;
+                case 7: return Integer.valueOf(item.itemId);
+                case 8: return item.characteristicType;
+                case 9: return Double.isNaN(item.x) ? "" : Double.valueOf(item.x);
+                case 10: return Double.isNaN(item.y) ? "" : Double.valueOf(item.y);
+                case 11: return Double.isNaN(item.z) ? "" : Double.valueOf(item.z);
                 default: return "";
             }
         }

@@ -7,8 +7,10 @@ import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
 import java.awt.event.MouseEvent;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -55,7 +57,6 @@ import com.ptc.pfc.pfcModelItem.Parameter;
 import com.ptc.pfc.pfcTable.ParamMode;
 import com.ptc.pfc.pfcTable.Table;
 import com.ptc.pfc.pfcTable.TableCell;
-import com.ptc.pfc.pfcTable.Tables;
 import com.ptc.pfc.pfcTable.pfcTable;
 import com.ptc.pfc.pfcView2D.View2D;
 
@@ -85,11 +86,25 @@ final class NexusDrawingCheck {
     private void scan(NexusApiClient api) throws Exception {
         final int startingSheet = drawing.GetCurrentSheetNumber();
         final int sheetCount = drawing.GetNumberOfSheets();
-        List<NexusDrawingCheckSettings.TitleRule> rules = settings.titleRules();
+        List<NexusDrawingTitleTables.Definition> titleTables = new ArrayList<NexusDrawingTitleTables.Definition>();
+        String drawingKey = NexusDrawingTablePicker.drawingKey(drawing);
+        String drawingName = NexusJLink.logicalCreoFileName(drawing.GetFileName());
+        for (NexusDrawingTitleTables.Definition table : NexusDrawingTitleTables.load(settings)) {
+            if (table.pick == null || table.pick.drawing.equalsIgnoreCase(drawingKey)
+                    || table.pick.drawing.equalsIgnoreCase(drawingName)) {
+                if (table.pick != null && table.pick.sheet > sheetCount) {
+                    manual(Topic.TITLE_BLOCK, 0, table.name, "The picked table's sheet is missing. Pick the table again in Settings.");
+                } else {
+                    titleTables.add(table);
+                }
+            }
+        }
         boolean checkMetadata = NexusDrawingMetadata.hasMappings(settings);
         boolean titleNeedsNexus = false;
-        for (NexusDrawingCheckSettings.TitleRule rule : rules) {
-            if (NexusDrawingCheckSettings.NEXUS_ITEM.equals(rule.source)) titleNeedsNexus = true;
+        for (NexusDrawingTitleTables.Definition table : titleTables) {
+            for (NexusDrawingTitleTables.Rule rule : table.fields) {
+                if (NexusDrawingCheckSettings.NEXUS_ITEM.equals(rule.source)) titleNeedsNexus = true;
+            }
         }
         if (checkMetadata || titleNeedsNexus) metadata = NexusDrawingMetadata.load(drawing, api);
         boolean matchedFormat = false;
@@ -104,11 +119,16 @@ final class NexusDrawingCheck {
                     continue;
                 }
                 scanNotes(sheet);
-                if (!rules.isEmpty() && (sheet == 1 || settings.enabled("everySheet", false))) {
+                if (!titleTables.isEmpty()) {
                     try {
-                        if (matchesConfiguredFormat(sheet)) {
+                        List<NexusDrawingTitleTables.Definition> sheetTables = new ArrayList<NexusDrawingTitleTables.Definition>();
+                        for (NexusDrawingTitleTables.Definition table : titleTables) {
+                            if (table.pick == null ? sheet == 1 || settings.enabled("everySheet", false)
+                                    : table.pick.sheet == sheet) sheetTables.add(table);
+                        }
+                        if (!sheetTables.isEmpty() && matchesConfiguredFormat(sheet)) {
                             matchedFormat = true;
-                            scanTitleBlock(sheet, rules);
+                            scanTitleBlock(sheet, sheetTables);
                         }
                     } catch (jxthrowable error) {
                         manual(Topic.TITLE_BLOCK, sheet, "Title block", "Creo could not read the title block: " + error.toString());
@@ -121,7 +141,7 @@ final class NexusDrawingCheck {
         }
         checkRequiredNotes();
         if (checkMetadata) checkMappedParameters();
-        if (!rules.isEmpty() && !matchedFormat && !settings.text("format").isEmpty()) {
+        if (!titleTables.isEmpty() && !matchedFormat && !settings.text("format").isEmpty()) {
             manual(Topic.TITLE_BLOCK, 0, "Title block",
                 "No checked sheet uses the configured format " + settings.text("format") + ".");
         }
@@ -207,63 +227,87 @@ final class NexusDrawingCheck {
         }
     }
 
-    private void scanTitleBlock(int sheet, List<NexusDrawingCheckSettings.TitleRule> rules) throws jxthrowable {
-        List<Table> candidates = new ArrayList<Table>();
-        try {
-            Tables tables = drawing.ListTables();
-            String marker = normalize(settings.text("marker"));
-            for (int index = 0; tables != null && index < tables.getarraysize(); index++) {
-                Table table = tables.get(index);
-                if (table.GetSegmentCount() == 1 && table.GetSegmentSheet(0) == sheet
-                    && (marker.isEmpty() || hasMarker(table, marker))) {
-                    candidates.add(table);
-                }
-            }
-        } catch (XToolkitNotFound absent) {
-            // No tables on the drawing.
+    private void scanTitleBlock(int sheet, List<NexusDrawingTitleTables.Definition> definitions) throws jxthrowable {
+        List<Table> onSheet = new ArrayList<Table>();
+        for (Table table : NexusDrawingTablePicker.tables(drawing)) {
+            if (NexusDrawingTablePicker.onSheet(table, sheet)) onSheet.add(table);
         }
-        if (candidates.size() != 1) {
-            manual(Topic.TITLE_BLOCK, sheet, "Title block", candidates.isEmpty()
-                ? "No matching table. Check the title block marker in Settings."
-                : "Several tables match. Set a unique title block marker in Settings.");
-            return;
-        }
-        Table table = candidates.get(0);
-        for (NexusDrawingCheckSettings.TitleRule rule : rules) {
-            String label = rule.field + " (R" + rule.row + " C" + rule.column + ")";
+        Map<String, List<Table>> byMarker = new HashMap<String, List<Table>>();
+        for (NexusDrawingTitleTables.Definition definition : definitions) {
             try {
-                if (rule.row > table.GetRowCount() || rule.column > table.GetColumnCount()) {
-                    manual(Topic.TITLE_BLOCK, sheet, label, "The configured cell is outside this table.");
-                    continue;
-                }
-                TableCell cell = pfcTable.TableCell_Create(rule.row, rule.column);
-                String actual = cellText(table, cell, ParamMode.DWGTABLE_NORMAL);
-                Matcher unresolved = PARAMETER.matcher(actual);
-                boolean unresolvedCell = settings.enabled("unresolved", true) && unresolved.find();
-                if (unresolvedCell) {
-                    String symbolic = cellText(table, cell, ParamMode.DWGTABLE_FULL);
-                    flagUnresolved(Topic.TITLE_BLOCK, sheet, label, actual, symbolic);
-                }
-                if (actual.isEmpty()) {
-                    add(Topic.TITLE_BLOCK, Severity.WARNING, sheet, label, "Blank", "A filled title block field");
-                } else if (!unresolvedCell && !NexusDrawingCheckSettings.REQUIRED.equals(rule.source)) {
-                    String expected = expectedValue(table, cell, rule);
-                    if (expected.isEmpty()) {
-                        manual(Topic.TITLE_BLOCK, sheet, label, NexusDrawingCheckSettings.NEXUS_ITEM.equals(rule.source)
-                            ? (metadata.reason.isEmpty() ? "The Nexus Item value is blank." : metadata.reason)
-                            : "The configured " + rule.source.toLowerCase(Locale.ROOT)
-                                + " " + rule.value + " is unavailable.");
-                    } else if (!normalize(actual).equals(normalize(expected))) {
-                        add(Topic.TITLE_BLOCK, Severity.WARNING, sheet, label, actual, expected);
+                Table table = null;
+                if (definition.pick != null) {
+                    for (Table candidate : onSheet) {
+                        if (candidate.GetId() == definition.pick.id) {
+                            table = candidate;
+                            break;
+                        }
                     }
+                    if (table == null) {
+                        manual(Topic.TITLE_BLOCK, sheet, definition.name, "The picked table could not be found. Pick it again in Settings.");
+                        continue;
+                    }
+                } else {
+                    String marker = normalize(definition.marker);
+                    List<Table> candidates = byMarker.get(marker);
+                    if (candidates == null) {
+                        candidates = new ArrayList<Table>();
+                        for (Table candidate : onSheet) {
+                            if (marker.isEmpty() || hasMarker(candidate, marker)) candidates.add(candidate);
+                        }
+                        byMarker.put(marker, candidates);
+                    }
+                    if (candidates.size() != 1) {
+                        manual(Topic.TITLE_BLOCK, sheet, definition.name, candidates.isEmpty() ? "No matching table."
+                            : "Several tables match. Use unique table text or pick the table in Settings.");
+                        continue;
+                    }
+                    table = candidates.get(0);
+                }
+                add(Topic.TITLE_BLOCK, Severity.MATCH, sheet, definition.name, "Found table " + table.GetId(), "");
+                for (NexusDrawingTitleTables.Rule rule : definition.fields) {
+                    scanTitleField(sheet, definition.name, table, rule);
                 }
             } catch (jxthrowable error) {
-                manual(Topic.TITLE_BLOCK, sheet, label, "Creo could not read the configured cell or parameter: " + error.toString());
+                manual(Topic.TITLE_BLOCK, sheet, definition.name, "Creo could not identify the table: " + error.toString());
             }
         }
     }
 
-    private static boolean hasMarker(Table table, String marker) throws jxthrowable {
+    private void scanTitleField(int sheet, String tableName, Table table, NexusDrawingTitleTables.Rule rule) {
+        String label = tableName + " / " + rule.field + " (R" + rule.row + " C" + rule.column + ")";
+        try {
+            if (rule.row > table.GetRowCount() || rule.column > table.GetColumnCount()) {
+                manual(Topic.TITLE_BLOCK, sheet, label, "The configured cell is outside this table.");
+                return;
+            }
+            TableCell cell = pfcTable.TableCell_Create(rule.row, rule.column);
+            String actual = cellText(table, cell, ParamMode.DWGTABLE_NORMAL);
+            Matcher unresolved = PARAMETER.matcher(actual);
+            boolean unresolvedCell = settings.enabled("unresolved", true) && unresolved.find();
+            if (unresolvedCell) {
+                String symbolic = cellText(table, cell, ParamMode.DWGTABLE_FULL);
+                flagUnresolved(Topic.TITLE_BLOCK, sheet, label, actual, symbolic);
+            }
+            if (actual.isEmpty()) {
+                add(Topic.TITLE_BLOCK, Severity.WARNING, sheet, label, "Blank", "A filled title block field");
+            } else if (!unresolvedCell && !NexusDrawingCheckSettings.REQUIRED.equals(rule.source)) {
+                String expected = expectedValue(table, cell, rule);
+                if (expected.isEmpty()) {
+                    manual(Topic.TITLE_BLOCK, sheet, label, NexusDrawingCheckSettings.NEXUS_ITEM.equals(rule.source)
+                        ? (metadata.reason.isEmpty() ? "The Nexus Item value is blank." : metadata.reason)
+                        : "The configured " + rule.source.toLowerCase(Locale.ROOT)
+                            + " " + rule.value + " is unavailable.");
+                } else if (!normalize(actual).equals(normalize(expected))) {
+                    add(Topic.TITLE_BLOCK, Severity.WARNING, sheet, label, actual, expected);
+                }
+            }
+        } catch (jxthrowable error) {
+            manual(Topic.TITLE_BLOCK, sheet, label, "Creo could not read the configured cell or parameter: " + error.toString());
+        }
+    }
+
+    static boolean hasMarker(Table table, String marker) throws jxthrowable {
         int rows = table.GetRowCount();
         int columns = table.GetColumnCount();
         for (int row = 1; row <= rows; row++) {
@@ -284,7 +328,7 @@ final class NexusDrawingCheck {
         }
     }
 
-    private String expectedValue(Table table, TableCell cell, NexusDrawingCheckSettings.TitleRule rule) throws jxthrowable {
+    private String expectedValue(Table table, TableCell cell, NexusDrawingTitleTables.Rule rule) throws jxthrowable {
         if (NexusDrawingCheckSettings.FIXED.equals(rule.source)) return rule.value;
         if (NexusDrawingCheckSettings.NEXUS_ITEM.equals(rule.source)) return MiniJson.text(metadata.values, rule.value);
         Model model = drawing;
@@ -424,7 +468,11 @@ final class NexusDrawingCheck {
         if (dimension == null) return;
         try {
             if (!dimension.GetIsDisplayed()) return;
-            boolean reference = dimension.GetIsReference();
+            String text = NexusDrawingExtractor.dimensionPatternText(dimension);
+            boolean reference = settings.isReference(dimension.GetIsReference(), text);
+            if (!reference && settings.hasReferencePattern()) {
+                reference = settings.isReference(false, NexusDrawingExtractor.readableDimensionText(dimension, text));
+            }
             if (reference && !settings.enabled("references", false)) return;
             View2D view;
             try {
@@ -441,7 +489,6 @@ final class NexusDrawingCheck {
             if (!checkedDimensions.add(key)) return;
             String label = "Dimension " + id + (viewName.isEmpty() ? "" : " / " + viewName);
             if (settings.enabled("override", true)) {
-                String text = stringText(dimension.GetTexts());
                 if (OVERRIDE.matcher(text).find()) {
                     add(Topic.DIMENSIONS, Severity.WARNING, locatedSheet, label, text,
                         "Review the @O display override. Nominal value: " + dimension.GetDimValue());
@@ -551,7 +598,7 @@ final class NexusDrawingCheck {
         button.setEnabled(finding != null && finding.sheet > 0);
     }
 
-    private static String normalize(String value) {
+    static String normalize(String value) {
         return value.trim().replaceAll("\\s+", " ").toLowerCase(Locale.ROOT);
     }
 

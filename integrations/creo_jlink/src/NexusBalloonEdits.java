@@ -449,6 +449,11 @@ final class NexusBalloonEdits {
         return null;
     }
 
+    static Selection balloonReference(DetailSymbolInstItem balloon) throws jxthrowable {
+        Attachment attached = itemAttachment(balloon.GetInstructions(true));
+        return attached instanceof OffsetAttachment ? ((OffsetAttachment) attached).GetAttachedGeometry() : null;
+    }
+
     private DetailSymbolInstInstructions refreshedInstructions(BalloonChoice balloon) throws jxthrowable {
         DetailSymbolInstItem current = (DetailSymbolInstItem) drawing.GetDetailItem(DetailType.DETAIL_SYM_INSTANCE, balloon.id);
         if (current == null) throw new IllegalArgumentException(balloon + " is no longer on the drawing.");

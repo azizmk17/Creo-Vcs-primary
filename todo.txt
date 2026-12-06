@@ -1,1 +1,5 @@
-when retrive load the drawings only for the retrieved item
+window for validation process for the validator
+for now let's start by inspectling only the drawing: 
+the validator before the dilivery should inspect the drawing with the jlink tools and manually 
+so make a process, the validator check mark every step he does (example: Material, part thickness, color, general note, ..etc) and if he check mark everything mark a green flag means he can outgoing the delivery (deliverable is ready).
+the rules should be defined by the user before.

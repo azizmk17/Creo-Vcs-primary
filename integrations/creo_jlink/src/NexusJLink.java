@@ -360,7 +360,16 @@ public class NexusJLink {
         addCommand("NexusPDM.DrawingCheckSettings", "NexusDrawingCheckSettings", "NexusDrawingCheckSettingsHelp", new CommandAction() {
             public void run() throws Exception {
                 Model model = currentOrActiveModel();
-                NexusDrawingCheckSettings.open(model instanceof Model2D ? (Model2D) model : null, api);
+                NexusDrawingCheckSettings.open(session, model instanceof Model2D ? (Model2D) model : null, api);
+            }
+        });
+        addCommand("NexusPDM.DrawingValidation", "NexusDrawingValidation", "NexusDrawingValidationHelp", new CommandAction() {
+            public void run() throws Exception {
+                Model model = requireCurrentModel();
+                if (!(model instanceof Model2D)) {
+                    throw new IllegalStateException("Activate a Creo drawing before opening Drawing Validation.");
+                }
+                NexusDrawingValidation.open(session, (Model2D) model, api);
             }
         });
         addCommand("NexusPDM.Ballooning", "NexusBallooning", "NexusBallooningHelp", new CommandAction() {
@@ -378,6 +387,7 @@ public class NexusJLink {
             && !"NexusPDM.ExportSettings".equals(commandName)
             && !"NexusPDM.CheckDrawing".equals(commandName)
             && !"NexusPDM.DrawingCheckSettings".equals(commandName)
+            && !"NexusPDM.DrawingValidation".equals(commandName)
             && !"NexusPDM.Deliverables".equals(commandName)
             && !"NexusPDM.Ballooning".equals(commandName)
             && !"NexusPDM.OpenDrawings".equals(commandName);
@@ -391,6 +401,7 @@ public class NexusJLink {
             && !"NexusPDM.ExportSettings".equals(commandName)
             && !"NexusPDM.CheckDrawing".equals(commandName)
             && !"NexusPDM.DrawingCheckSettings".equals(commandName)
+            && !"NexusPDM.DrawingValidation".equals(commandName)
             && !"NexusPDM.MasterMode".equals(commandName)
             && !"NexusPDM.Ballooning".equals(commandName)) {
             String iconName = commandName.substring("NexusPDM.".length());
