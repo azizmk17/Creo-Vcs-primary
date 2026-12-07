@@ -14,17 +14,12 @@ import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 
 import com.ptc.cipjava.jxthrowable;
-import com.ptc.pfc.pfcAssembly.ComponentPath;
-import com.ptc.pfc.pfcBase.Envelope2D;
-import com.ptc.pfc.pfcBase.Point2D;
 import com.ptc.pfc.pfcBase.Point3D;
-import com.ptc.pfc.pfcBase.Transform3D;
 import com.ptc.pfc.pfcDetail.Attachment;
 import com.ptc.pfc.pfcDetail.Attachments;
 import com.ptc.pfc.pfcDetail.DetailItem;
 import com.ptc.pfc.pfcDetail.DetailItems;
 import com.ptc.pfc.pfcDetail.DetailLeaders;
-import com.ptc.pfc.pfcDetail.DetailNoteItem;
 import com.ptc.pfc.pfcDetail.DetailSymbolDefItem;
 import com.ptc.pfc.pfcDetail.DetailSymbolInstInstructions;
 import com.ptc.pfc.pfcDetail.DetailSymbolInstItem;
@@ -36,8 +31,6 @@ import com.ptc.pfc.pfcDetail.OffsetAttachment;
 import com.ptc.pfc.pfcDetail.SymbolDefAttachmentType;
 import com.ptc.pfc.pfcDetail.SymbolDefAttachments;
 import com.ptc.pfc.pfcDetail.pfcDetail;
-import com.ptc.pfc.pfcDimension2D.Dimension2D;
-import com.ptc.pfc.pfcDimension2D.Dimension2Ds;
 import com.ptc.pfc.pfcExceptions.XToolkitBadInputs;
 import com.ptc.pfc.pfcExceptions.XToolkitNotFound;
 import com.ptc.pfc.pfcModel.Model;
@@ -69,8 +62,7 @@ final class NexusBalloonEdits {
         this.sheet = sheet;
     }
 
-    void place(File symbolFile, NexusBallooningService.Numbering numbering, boolean skipUsed, Side side,
-            Double clearance) throws Exception {
+    void place(File symbolFile, NexusBallooningService.Numbering numbering, boolean skipUsed, boolean attachToObject) throws Exception {
         Set<Integer> used = new HashSet<Integer>();
         if (skipUsed) {
             DetailItems items = listItems(DetailType.DETAIL_SYM_INSTANCE, null);
@@ -96,7 +88,7 @@ final class NexusBalloonEdits {
                     throw new IllegalArgumentException("There are no remaining numbers in this sequence.");
                 }
                 String number = numbering.label();
-                Attachment attachment = side == null ? pickFree(number) : pickObject(number, side, clearance);
+                Attachment attachment = attachToObject ? pickObject(number) : pickFree(number);
                 if (attachment == null) break;
                 if (!authorized) {
                     if (!NexusJLink.beginBalloonEdit(drawing)) return;
@@ -112,14 +104,11 @@ final class NexusBalloonEdits {
     }
 
     private Attachment pickFree(String number) throws Exception {
-        NexusBallooningService.prompt(session, "NexusBalloonPlacePrompt", number);
-        MouseStatus pick = session.UIGetNextMousePick(null);
-        if (pick == null || pick.GetSelectedButton() != MouseButton.MOUSE_BTN_LEFT) return null;
-        requireActiveSheet();
-        return pfcDetail.FreeAttachment_Create(pick.GetPosition());
+        Point3D position = pickPosition("NexusBalloonPlacePrompt", number);
+        return position == null ? null : pfcDetail.FreeAttachment_Create(position);
     }
 
-    private Attachment pickObject(String number, Side side, Double clearance) throws Exception {
+    private Attachment pickObject(String number) throws Exception {
         NexusBallooningService.prompt(session, "NexusBalloonObjectPrompt", number);
         SelectionOptions options = pfcSelect.SelectionOptions_Create("dimension,ref_dim,any_note,dtl_symbol,edge,curve,point,surface");
         options.SetMaxNumSels(Integer.valueOf(1));
@@ -127,81 +116,16 @@ final class NexusBalloonEdits {
         if (selections == null || selections.getarraysize() == 0) return null;
         requireActiveSheet();
         Selection selected = selections.get(0);
-        Point3D anchor = objectPoint(selected, side);
-        if (anchor == null) throw new IllegalArgumentException("Creo could not locate this object on the sheet. Pick a visible dimension, note, symbol, or model edge.");
-        double gap = clearance == null ? Math.max(20.0, 4.0 * drawing.GetTextHeight()) : screenClearance(side, clearance.doubleValue());
-        return pfcDetail.OffsetAttachment_Create(selected,
-            point(anchor.get(0) + side.x * gap, anchor.get(1) + side.y * gap, 0.0));
+        Point3D position = pickPosition("NexusBalloonAttachedPlacePrompt", number);
+        return position == null ? null : pfcDetail.OffsetAttachment_Create(selected, position);
     }
 
-    private double screenClearance(Side side, double distance) throws jxthrowable {
-        Transform3D toSheet = drawing.GetSheetTransform(sheet);
-        Point3D origin = toSheet.TransformPoint(point(0, 0, 0));
-        Point3D unit = toSheet.TransformPoint(point(side.x, side.y, 0));
-        double scale = Math.hypot(unit.get(0) - origin.get(0), unit.get(1) - origin.get(1));
-        if (!(scale > 0) || Double.isInfinite(distance / scale)) {
-            throw new IllegalArgumentException("Creo could not convert the clearance from the active sheet's units.");
-        }
-        return distance / scale;
-    }
-
-    private Point3D objectPoint(Selection selected, Side side) throws jxthrowable {
-        ModelItem item = selected.GetSelItem();
-        View2D view;
-        try {
-            view = selected.GetSelView2D();
-        } catch (XToolkitNotFound noView) {
-            view = null;
-        }
-        if (view != null && view.GetSheetNumber() != sheet) return null;
-        if (item instanceof Dimension2D) return ((Dimension2D) item).GetLocation();
-        if (item instanceof DetailSymbolInstItem) {
-            return attachmentPoint(itemAttachment(((DetailSymbolInstItem) item).GetInstructions(true)));
-        }
-        if (item instanceof DetailNoteItem) return notePoint((DetailNoteItem) item, side);
-        if (item == null) return null;
-        ModelItemType type = item.GetType();
-        if (type == ModelItemType.ITEM_DIMENSION || type == ModelItemType.ITEM_REF_DIMENSION) {
-            if (!(item.GetDBParent() instanceof Model)) return null;
-            Dimension2Ds shown = drawing.ListShownDimensions((Model) item.GetDBParent(), type);
-            for (int index = 0; shown != null && index < shown.getarraysize(); index++) {
-                Dimension2D dimension = shown.get(index);
-                if (dimension.GetId() == item.GetId()) {
-                    View2D ownerView = dimension.GetView();
-                    if (ownerView != null && ownerView.GetSheetNumber() == sheet) return dimension.GetLocation();
-                }
-            }
-            return null;
-        }
-        Point3D point = selected.GetPoint();
-        if (point == null || view == null) return null;
-        ComponentPath path;
-        try {
-            path = selected.GetPath();
-        } catch (XToolkitNotFound rootModel) {
-            path = null;
-        }
-        if (path != null) point = path.GetTransform(true).TransformPoint(point);
-        return view.GetTransform().TransformPoint(point);
-    }
-
-    private static Point3D notePoint(DetailNoteItem note, Side side) throws jxthrowable {
-        Envelope2D outline = note.GetLineEnvelope(0);
-        if (outline == null) return null;
-        double minX = Double.POSITIVE_INFINITY, minY = Double.POSITIVE_INFINITY;
-        double maxX = Double.NEGATIVE_INFINITY, maxY = Double.NEGATIVE_INFINITY;
-        for (int corner = 0; corner < 4; corner++) {
-            Point2D coordinate = outline.get(corner / 2).get(corner % 2);
-            double x = coordinate.get(0);
-            double y = coordinate.get(1);
-            minX = Math.min(minX, x);
-            minY = Math.min(minY, y);
-            maxX = Math.max(maxX, x);
-            maxY = Math.max(maxY, y);
-        }
-        double x = side.x < 0 ? minX : side.x > 0 ? maxX : (minX + maxX) / 2;
-        double y = side.y < 0 ? minY : side.y > 0 ? maxY : (minY + maxY) / 2;
-        return point(x, y, 0.0);
+    private Point3D pickPosition(String message, String number) throws Exception {
+        NexusBallooningService.prompt(session, message, number);
+        MouseStatus pick = session.UIGetNextMousePick(null);
+        if (pick == null || pick.GetSelectedButton() != MouseButton.MOUSE_BTN_LEFT) return null;
+        requireActiveSheet();
+        return pick.GetPosition();
     }
 
     int align(boolean vertically) throws Exception {
@@ -526,21 +450,6 @@ final class NexusBalloonEdits {
                 || drawing.GetCurrentSheetNumber() != sheet) {
             throw new IllegalArgumentException("Return to the original drawing sheet and try again.");
         }
-    }
-
-    enum Side {
-        LEFT("Left", -1, 0), RIGHT("Right", 1, 0), ABOVE("Above", 0, 1), BELOW("Below", 0, -1);
-
-        final String label;
-        final int x, y;
-
-        Side(String label, int x, int y) {
-            this.label = label;
-            this.x = x;
-            this.y = y;
-        }
-
-        public String toString() { return label; }
     }
 
     private static final class BalloonChoice {

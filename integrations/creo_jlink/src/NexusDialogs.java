@@ -94,6 +94,35 @@ public final class NexusDialogs {
             && ((Integer) value).intValue() == JOptionPane.YES_OPTION;
     }
 
+    public static boolean confirmMasterCheckin(String summary, List<String> warnings) {
+        JTextArea details = new JTextArea("Warnings\n\n" + joinWarnings(warnings)
+            + "\n\n" + summary, 14, 66);
+        details.setEditable(false);
+        details.setLineWrap(true);
+        details.setWrapStyleWord(true);
+        details.setForeground(new Color(119, 66, 6));
+        details.setBackground(new Color(255, 243, 218));
+        details.setBorder(BorderFactory.createEmptyBorder(8, 9, 8, 9));
+        details.setCaretPosition(0);
+        String proceed = "Proceed with Check In";
+        String cancel = "Cancel";
+        JOptionPane pane = new JOptionPane(
+            new JScrollPane(details),
+            JOptionPane.WARNING_MESSAGE, JOptionPane.DEFAULT_OPTION, null,
+            new Object[] {proceed, cancel}, cancel
+        );
+        return proceed.equals(show(pane, "Master Mode Check In"));
+    }
+
+    private static String joinWarnings(List<String> warnings) {
+        StringBuilder text = new StringBuilder();
+        for (String warning : warnings) {
+            if (text.length() > 0) text.append("\n\n");
+            text.append(warning);
+        }
+        return text.toString();
+    }
+
     public static String input(String message, String title) {
         final JTextField field = new JTextField(34);
         JOptionPane pane = new JOptionPane(
@@ -811,16 +840,20 @@ public final class NexusDialogs {
             table.getCellEditor().stopCellEditing();
         }
         List<Integer> selected = new ArrayList<Integer>();
+        List<Integer> skipped = new ArrayList<Integer>();
         for (int index = 0; index < model.getRowCount(); index++) {
-            if ("Check in".equals(model.actionAt(index))) {
+            String action = model.actionAt(index);
+            if ("Check in".equals(action)) {
                 selected.add(Integer.valueOf(index));
+            } else if ("Skip".equals(action)) {
+                skipped.add(Integer.valueOf(index));
             }
         }
         int[] indexes = new int[selected.size()];
         for (int index = 0; index < selected.size(); index++) {
             indexes[index] = selected.get(index).intValue();
         }
-        return new ChecklistResult(indexes, note.getText());
+        return new ChecklistResult(indexes, skipped, note.getText());
     }
 
     private static void showMessage(String message, String title, int messageType) {
@@ -1002,10 +1035,12 @@ public final class NexusDialogs {
 
     public static final class ChecklistResult {
         public final int[] selectedIndexes;
+        public final List<Integer> skippedIndexes;
         public final String note;
 
-        private ChecklistResult(int[] selectedIndexes, String note) {
+        private ChecklistResult(int[] selectedIndexes, List<Integer> skippedIndexes, String note) {
             this.selectedIndexes = selectedIndexes;
+            this.skippedIndexes = skippedIndexes;
             this.note = note == null ? "" : note;
         }
     }

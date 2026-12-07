@@ -191,6 +191,11 @@ public final class NexusDeliverableExporter {
     }
 
     public static List<Map<String, Object>> exportForCheckin(Session session, Map<Integer, Model> selected, Set<Integer> attachable) throws Exception {
+        return exportForCheckin(session, selected, attachable, null);
+    }
+
+    public static List<Map<String, Object>> exportForCheckin(Session session, Map<Integer, Model> selected,
+            Set<Integer> attachable, List<String> warnings) throws Exception {
         if (attachable.isEmpty()) return new ArrayList<Map<String, Object>>();
         NexusDeliverableExporter exporter = new NexusDeliverableExporter(session);
         exporter.loadPreferences();
@@ -206,32 +211,12 @@ public final class NexusDeliverableExporter {
             if (!attachable.contains(entry.getKey())) continue;
             Model model = entry.getValue();
             if (!(model instanceof Model2D)) continue;
-            DrawingRow drawing = new DrawingRow(model, exporter.logicalFileName(model));
-            drawing.parameters = exporter.modelParameters(model);
-            Models references = ((Model2D) model).ListModels();
-            for (int index = 0; references != null && index < references.getarraysize(); index++) {
-                Model reference = references.get(index);
-                if (!exporter.isSolidModel(reference)) continue;
-                ModelInfo info = new ModelInfo(reference, exporter.logicalFileName(reference));
-                info.parameters = exporter.modelParameters(reference);
-                drawing.references.add(info);
-            }
-            if (drawing.references.isEmpty()) throw new IllegalStateException("No PRT/ASM reference was found for " + drawing.fileName);
-            drawing.namingModel = drawing.references.get(0);
-            File destination = new File(folder, "cad-" + entry.getKey());
-            if (!destination.mkdirs()) throw new IllegalStateException("Cannot create a drawing export folder.");
-            ExportTask pdf = exporter.createTask("PDF", model, drawing.fileName,
-                exporter.preferences.getProperty("pdfTemplate", DEFAULT_PDF_TEMPLATE), ".pdf", destination, drawing.namingModel, drawing);
-            exporter.commitOutput(entry.getKey(), pdf, generated, outputs);
-            for (ModelInfo reference : drawing.references) {
-                String canonical = NexusJLink.checkinOutputIdentity(reference.model);
-                if (!selectedNames.contains(reference.fileName.toLowerCase(Locale.ROOT))
-                    && !selectedNames.contains(canonical.toLowerCase(Locale.ROOT))) continue;
-                coveredModels.add(canonical.toLowerCase(Locale.ROOT));
-                coveredModels.add(reference.fileName.toLowerCase(Locale.ROOT));
-                ExportTask step = exporter.createTask("STEP", reference.model, reference.fileName,
-                    exporter.preferences.getProperty("stepTemplate", DEFAULT_STEP_TEMPLATE), ".step", destination, reference, drawing);
-                exporter.commitOutput(entry.getKey(), step, generated, outputs);
+            String name = exporter.logicalFileName(model);
+            try {
+                exporter.exportCheckinDrawing(entry.getKey(), (Model2D) model, name, folder, selectedNames,
+                    coveredModels, generated, outputs, warnings);
+            } catch (Exception error) {
+                reportCheckinExportFailure(warnings, name, error);
             }
         }
         for (Map.Entry<Integer, Model> entry : selected.entrySet()) {
@@ -239,15 +224,64 @@ public final class NexusDeliverableExporter {
             Model model = entry.getValue();
             String name = exporter.logicalFileName(model);
             if (!exporter.isSolidModel(model) || coveredModels.contains(name.toLowerCase(Locale.ROOT))) continue;
-            File destination = new File(folder, "cad-" + entry.getKey());
-            if (!destination.mkdirs()) throw new IllegalStateException("Cannot create a model export folder.");
-            ModelInfo info = new ModelInfo(model, name);
-            info.parameters = exporter.modelParameters(model);
-            ExportTask step = exporter.createTask("STEP", model, name,
-                exporter.preferences.getProperty("stepTemplate", DEFAULT_STEP_TEMPLATE), ".step", destination, info, null);
-            exporter.commitOutput(entry.getKey(), step, generated, outputs);
+            try {
+                File destination = new File(folder, "cad-" + entry.getKey());
+                if (!destination.isDirectory() && !destination.mkdirs()) throw new IllegalStateException("Cannot create a model export folder.");
+                ModelInfo info = new ModelInfo(model, name);
+                info.parameters = exporter.modelParameters(model);
+                ExportTask step = exporter.createTask("STEP", model, name,
+                    exporter.preferences.getProperty("stepTemplate", DEFAULT_STEP_TEMPLATE), ".step", destination, info, null);
+                exporter.commitOutput(entry.getKey(), step, generated, outputs);
+            } catch (Exception error) {
+                reportCheckinExportFailure(warnings, "STEP for " + name, error);
+            }
         }
         return outputs;
+    }
+
+    private void exportCheckinDrawing(int cadId, Model2D model, String name, File folder,
+            Set<String> selectedNames, Set<String> coveredModels, Map<String, ExportTask> generated,
+            List<Map<String, Object>> outputs, List<String> warnings) throws Exception {
+        DrawingRow drawing = new DrawingRow(model, name);
+        drawing.parameters = modelParameters(model);
+        Models references = model.ListModels();
+        for (int index = 0; references != null && index < references.getarraysize(); index++) {
+            Model reference = references.get(index);
+            if (!isSolidModel(reference)) continue;
+            ModelInfo info = new ModelInfo(reference, logicalFileName(reference));
+            info.parameters = modelParameters(reference);
+            drawing.references.add(info);
+        }
+        if (drawing.references.isEmpty()) throw new IllegalStateException("Creo did not expose a PRT/ASM reference for the drawing.");
+        drawing.namingModel = drawing.references.get(0);
+        File destination = new File(folder, "cad-" + cadId);
+        if (!destination.mkdirs()) throw new IllegalStateException("Cannot create a drawing export folder.");
+        try {
+            ExportTask pdf = createTask("PDF", model, drawing.fileName,
+                preferences.getProperty("pdfTemplate", DEFAULT_PDF_TEMPLATE), ".pdf", destination, drawing.namingModel, drawing);
+            commitOutput(cadId, pdf, generated, outputs);
+        } catch (Exception error) {
+            reportCheckinExportFailure(warnings, "PDF for " + name, error);
+        }
+        for (ModelInfo reference : drawing.references) {
+            String canonical = NexusJLink.checkinOutputIdentity(reference.model).toLowerCase(Locale.ROOT);
+            String referenceName = reference.fileName.toLowerCase(Locale.ROOT);
+            if (!selectedNames.contains(referenceName) && !selectedNames.contains(canonical)) continue;
+            try {
+                ExportTask step = createTask("STEP", reference.model, reference.fileName,
+                    preferences.getProperty("stepTemplate", DEFAULT_STEP_TEMPLATE), ".step", destination, reference, drawing);
+                commitOutput(cadId, step, generated, outputs);
+                coveredModels.add(canonical);
+                coveredModels.add(referenceName);
+            } catch (Exception error) {
+                reportCheckinExportFailure(warnings, "STEP for " + reference.fileName, error);
+            }
+        }
+    }
+
+    private static void reportCheckinExportFailure(List<String> warnings, String target, Exception error) throws Exception {
+        if (warnings == null) throw error;
+        warnings.add(target + ": " + error.toString());
     }
 
     private void commitOutput(int cadId, ExportTask task, Map<String, ExportTask> generated,

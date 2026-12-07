@@ -7,6 +7,7 @@ import stat
 import tempfile
 
 from core.services.cad_workspace_service import CadWorkspaceService
+from core.integrations.creo_formats import CreoFormatLibrary
 from core.services.commit_snapshot_service import _digest
 from core.services.master_work_service import MasterWorkService
 from utils import safe_copy2, safe_rmtree
@@ -30,7 +31,8 @@ def _logical_name(filename):
 
 
 def materialize_pending_review(
-    working_directory, project_id, commit_id, rows, selected, snapshots, pdm_repo, db_name, *, workspace_path,
+    working_directory, project_id, commit_id, rows, selected, snapshots, pdm_repo, db_name, *,
+    workspace_path, loaded_formats=(),
 ):
     """Copy selected submitted CAD and its dependency closure from the two authoritative stores."""
     master = Path(working_directory).resolve()
@@ -128,6 +130,7 @@ def materialize_pending_review(
     if root.resolve() != root:
         raise ValueError("The Pending review directory must be inside the selected local workspace.")
     folder = Path(tempfile.mkdtemp(prefix="review-", dir=root))
+    library = CreoFormatLibrary(db_name)
     try:
         package = []
         for filename, source, digest, source_type in files.values():
@@ -136,7 +139,14 @@ def materialize_pending_review(
             if digest and _digest(destination) != digest:
                 raise ValueError(f"{filename} changed while preparing the review copy.")
             destination.chmod(stat.S_IREAD)
-            package.append({"filename": filename, "path": str(destination), "source": source_type})
+            row = {"filename": filename, "path": str(destination), "source": source_type}
+            if _logical_name(filename).endswith(".drw"):
+                try:
+                    row.update(library.materialize(digest or _digest(destination), workspace,
+                                                   loaded=loaded_formats, source_dirs=(source.parent, master)))
+                except (OSError, ValueError) as error:
+                    row["format_warning"] = f"{filename}: {error}"
+            package.append(row)
     except Exception:
         for path in folder.iterdir():
             path.chmod(stat.S_IREAD | stat.S_IWRITE)

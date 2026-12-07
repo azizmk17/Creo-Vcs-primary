@@ -3,3 +3,14 @@ for now let's start by inspectling only the drawing:
 the validator before the dilivery should inspect the drawing with the jlink tools and manually 
 so make a process, the validator check mark every step he does (example: Material, part thickness, color, general note, ..etc) and if he check mark everything mark a green flag means he can outgoing the delivery (deliverable is ready).
 the rules should be defined by the user before.
+
+
+when placing the ballons with object relation don't mput the balloon near the the object with a gap instead make 2 click: one click to select the object, the second click plae the balloon.
+
+the format (.frm) should be saved in a geenric place managed by the app and the app copy it to the sessions when the user retrieve a model from the master directories or from the commit, any retrieve of a drawing bring the corresponding format with it, if the format is already in the session or in the dedicated local orking directory skip it of course (don't bring it twice)
+
+make a flag if the master mode is active
+make flag if the user is connected and add disconnect button
+
+
++ master mode checkin and part exists in the commit choose ignore or replace

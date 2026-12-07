@@ -170,6 +170,10 @@ Click the table cell on the drawing. Right-click or press Esc to cancel.
 Select a drawing object for balloon %0s. Press Esc to finish.
 #
 #
+%CINexusBalloonAttachedPlacePrompt
+Click where to place attached balloon %0s. Middle-click, right-click, or press Esc to finish.
+#
+#
 NexusOpenDrawings
 Open Selected Drawings
 #

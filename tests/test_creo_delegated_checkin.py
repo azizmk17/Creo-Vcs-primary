@@ -230,6 +230,58 @@ class DelegatedCheckinTests(unittest.TestCase):
         self.body["dependencies"] = {"bracket.prt": ["missing.prt"]}
         self.assert_blocked("dependency_source_required")
 
+    def test_master_mode_can_submit_assembly_without_unmanaged_cover(self):
+        assembly = self.root / "machine.asm.2"
+        assembly.write_bytes(b"#UGC:2 ASSEMBLY test")
+        cover = self.root / "cover.prt.1"
+        cover.write_bytes(self.source.read_bytes())
+        self.documents[2] = {"id": 2, "project_id": 9, "file_name": "machine.asm",
+                             "category": "ASSEMBLY", "checked_out_by": None}
+        self.body.update(paths=[str(assembly)], master_mode=True,
+                         dependencies={"machine.asm": ["cover.prt", "bracket.prt"]})
+
+        plan = self.controller.delegated_checkin(self.body, plan_only=True)
+        self.assertEqual([2], plan["cad_document_ids"])
+        self.assertEqual([str(assembly.resolve())], plan["paths"])
+        self.assertTrue(any("cover.prt has no managed CAD Document" in warning
+                            for warning in plan["master_warnings"]))
+        self.assert_blocked("master_checkin_review_required")
+
+        self.body.update(expected_cad_document_ids=plan["cad_document_ids"],
+                         accepted_master_warnings=plan["master_warnings"])
+        self.controller.delegated_checkin(self.body, checkout_only=True)
+        self.body["paths"] = plan["paths"]
+        self.submit()
+
+        self.bom.checkout_pdm_cad_document.assert_called_once_with(
+            2, as_user_id=8, explicit_item_checkout=True, checkout_related_drawings=False)
+        self.assertEqual([str(assembly.resolve())], self.service.commit_file.call_args.args[1])
+
+    def test_master_mode_warns_about_unloaded_registered_component_in_checkout_and_stage(self):
+        assembly = self.root / "new_asm.asm.7"
+        assembly.write_bytes(b"#UGC:2 ASSEMBLY test")
+        self.documents[2] = {"id": 2, "project_id": 9, "file_name": "new_asm.asm",
+                             "category": "ASSEMBLY", "checked_out_by": None}
+        self.documents[3] = {"id": 3, "project_id": 9, "file_name": "test.prt",
+                             "category": "COMPONENT", "checked_out_by": 99}
+        self.repo.list_cad_members.side_effect = lambda cad_id: [{"child_cad_document_id": 3}] if cad_id == 2 else []
+        self.body.update(paths=[str(assembly)], master_mode=True)
+
+        plan = self.controller.delegated_checkin(self.body, plan_only=True)
+        self.assertTrue(plan["master_mode_active"])
+        self.assertEqual([2], plan["cad_document_ids"])
+        self.assertEqual(["new_asm.asm: Dependency test.prt was not selected and will be excluded."],
+                         plan["master_warnings"])
+        self.body.update(accepted_master_warnings=plan["master_warnings"],
+                         expected_cad_document_ids=plan["cad_document_ids"])
+
+        self.controller.delegated_checkin(self.body, checkout_only=True)
+        self.submit()
+
+        self.bom.checkout_pdm_cad_document.assert_called_once_with(
+            2, as_user_id=8, explicit_item_checkout=True, checkout_related_drawings=False)
+        self.assertEqual([str(assembly.resolve())], self.service.commit_file.call_args.args[1])
+
     def test_cross_project_assembly_dependency_is_blocked(self):
         self.documents[1]["category"] = "ASSEMBLY"
         self.documents[2] = {"id": 2, "project_id": 99, "file_name": "foreign.prt"}

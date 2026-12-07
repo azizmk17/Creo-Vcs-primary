@@ -4,7 +4,6 @@ import java.io.File;
 import java.util.Locale;
 import javax.swing.BorderFactory;
 import javax.swing.JCheckBox;
-import javax.swing.JComboBox;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
@@ -42,9 +41,6 @@ public final class NexusBallooningService {
         JTextField start = new JTextField("1", 5);
         JTextField step = new JTextField("1", 5);
         JTextField digits = new JTextField("1", 5);
-        JComboBox<NexusBalloonEdits.Side> side = new JComboBox<NexusBalloonEdits.Side>(NexusBalloonEdits.Side.values());
-        JTextField clearance = new JTextField(5);
-        clearance.setToolTipText("Distance to the balloon center in the active sheet's units. Leave blank for automatic spacing.");
         JCheckBox skipUsed = new JCheckBox("Skip numbers already used in this drawing", true);
         JLabel status = new JLabel(" ");
 
@@ -57,13 +53,9 @@ public final class NexusBallooningService {
         settings.add(step);
         settings.add(new JLabel("Minimum digits"));
         settings.add(digits);
-        settings.add(new JLabel("Side of selected object"));
-        settings.add(side);
-        settings.add(new JLabel("Object clearance (sheet units, blank = auto)"));
-        settings.add(clearance);
         JPanel panel = new JPanel(new BorderLayout(6, 8));
         panel.setBorder(BorderFactory.createEmptyBorder(6, 6, 6, 6));
-        panel.add(new JLabel("<html>Place Free uses a drawing click. Place on Object lets you pick a drawing reference.<br>"
+        panel.add(new JLabel("<html>Place Free uses one click. For Place on Object, click the object, then the balloon position.<br>"
             + "To align, choose the balloons to move and a reference balloon from the current sheet.</html>"), BorderLayout.NORTH);
         panel.add(settings, BorderLayout.CENTER);
         JPanel footer = new JPanel(new BorderLayout(4, 4));
@@ -94,10 +86,7 @@ public final class NexusBallooningService {
                     Numbering numbering = new Numbering(number(start, "Starting number", 0, Integer.MAX_VALUE),
                         number(step, "Increment", 1, Integer.MAX_VALUE), number(digits, "Minimum digits", 1, 10));
                     try {
-                        NexusBalloonEdits.Side placementSide = PLACE_ON_OBJECT.equals(action)
-                            ? (NexusBalloonEdits.Side) side.getSelectedItem() : null;
-                        Double distance = placementSide == null ? null : clearance(clearance.getText());
-                        edits.place(file, numbering, skipUsed.isSelected(), placementSide, distance);
+                        edits.place(file, numbering, skipUsed.isSelected(), PLACE_ON_OBJECT.equals(action));
                     } finally {
                         if (numbering.placed > 0) {
                             start.setText(String.valueOf(numbering.next));
@@ -156,16 +145,6 @@ public final class NexusBallooningService {
             if (value >= min && value <= max) return value;
         } catch (NumberFormatException invalid) { }
         throw new IllegalArgumentException(name + " must be a whole number from " + min + " to " + max + ".");
-    }
-
-    private static Double clearance(String entered) {
-        String value = entered.trim();
-        if (value.isEmpty()) return null;
-        try {
-            double distance = Double.parseDouble(value.replace(',', '.'));
-            if (distance >= 0 && !Double.isInfinite(distance)) return Double.valueOf(distance);
-        } catch (NumberFormatException invalid) { }
-        throw new IllegalArgumentException("Enter a nonnegative clearance in the active sheet's units.");
     }
 
     static final class Numbering {

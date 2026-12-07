@@ -196,6 +196,24 @@ class CommitService(BaseService):
             or fallback
         )
 
+    def has_published_cad(self, document, project_id: int) -> bool:
+        if not document or int(document.get("project_id") or 0) != int(project_id):
+            return False
+        iteration = self.pdm_service.repo.get_current_cad_iteration(int(document["id"])) or {}
+        logical_name = str(document.get("file_name") or "").casefold()
+        project = self.project_service.get_project_by_id(int(project_id)) or {}
+        directory = str(project.get("working_directory") or "")
+        primary = str(iteration.get("primary_path") or "").strip()
+        path = primary if primary.casefold() != logical_name else ""
+        path = path or str(document.get("latest_creo_file_name") or "").strip() or primary
+        if not path or self._clean_creo_file_name(path).casefold() != logical_name:
+            return False
+        if not os.path.isabs(path):
+            if not directory:
+                return False
+            path = os.path.join(directory, path)
+        return safe_exists(path) and not safe_isdir(path)
+
     def _ensure_drawing_checkout_from_owner(
         self,
         cad_document: dict,
@@ -555,7 +573,12 @@ class CommitService(BaseService):
         target_commit_id: str | None = None,
         duplicate_action: str = "error",
         review_batch_cad_ids=(),
+        allow_published_drawing_model: bool = False,
     ):
+        if allow_published_drawing_model and not PermissionRepository().user_has_permission(
+            int(self.session.user_id or 0), "merge", int(self.session.project_id)
+        ):
+            raise PermissionError("Only Master/Admin can submit a drawing against its published model.")
         designer_user = self.user_service.get_user_by_username(designer)
         if not designer_user:
             raise ValueError("Unknown designer user")
@@ -855,7 +878,11 @@ class CommitService(BaseService):
                     str(pending.get("commit_id") or "") == str(requested_commit_id)
                     for pending in pending_rows
                 )
-            if not owner_is_in_target:
+            if not owner_is_in_target and not (
+                allow_published_drawing_model
+                and not row.get("nexus_branch_id")
+                and self.has_published_cad(owner_document, int(self.session.project_id))
+            ):
                 drawing_label = str(row.get("base_f_name") or row.get("filename") or "drawing")
                 model_label = owner_file_name or self._cad_document_label(
                     owner_document, "related model"

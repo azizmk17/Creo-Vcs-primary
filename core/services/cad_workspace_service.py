@@ -22,10 +22,12 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
+from config import DB_NAME
 from core.services.pdm_service import PdmService
 from core.services.project_service import ProjectService
 from core.session_manager import SessionManager
 from core.integrations.creo_file_validation import is_native_creo_file
+from core.integrations.creo_formats import CreoFormatLibrary
 
 
 _MANIFEST_NAME = ".creovcs-workspace.json"
@@ -393,6 +395,7 @@ class CadWorkspaceService:
         preserve_local_changes: bool = False,
         source_path: str | os.PathLike | None = None,
         editable: bool = True,
+        loaded_formats=(),
     ) -> dict:
         workspace = self.get_workspace(workspace_id)
         if not workspace or not workspace.get("available"):
@@ -509,8 +512,18 @@ class CadWorkspaceService:
         }
         manifest.setdefault("entries", {})[str(int(cad_document_id))] = entry
         self._save_manifest(workspace_id, manifest)
+        formats = {}
+        if logical_key.endswith(".drw"):
+            try:
+                formats = CreoFormatLibrary(getattr(self.pdm_service, "db_name", DB_NAME)).materialize(
+                    self._sha256(destination) if preserve_local_file else baseline_hash,
+                    path, loaded=loaded_formats, source_dirs=(source.parent,),
+                )
+            except (OSError, ValueError) as error:
+                formats = {"format_warning": f"{destination.name}: {error}"}
         return {
             **entry,
+            **formats,
             "workspace_id": workspace_id,
             "workspace_name": workspace["name"],
             "workspace_path": str(path),
@@ -527,6 +540,7 @@ class CadWorkspaceService:
         source_path: str | os.PathLike | None = None,
         include_related_drawings: bool = True,
         editable: bool = True,
+        loaded_formats=(),
     ) -> list[dict]:
         """Materialize a model CAD Document and its related DRW documents."""
         primary = self.materialize_cad_document(
@@ -536,6 +550,7 @@ class CadWorkspaceService:
             preserve_local_changes=preserve_local_changes,
             source_path=source_path,
             editable=editable,
+            loaded_formats=loaded_formats,
         )
         materialized = [primary]
         if not include_related_drawings:
@@ -550,6 +565,7 @@ class CadWorkspaceService:
                     int(drawing["id"]),
                     preserve_existing=True,
                     editable=editable,
+                    loaded_formats=loaded_formats,
                 )
             )
         return materialized

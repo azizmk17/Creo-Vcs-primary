@@ -13,7 +13,7 @@ import java.util.Map;
 
 public class NexusApiClient {
     private static final int CONNECT_TIMEOUT_MS = 1500;
-    private static final int READ_TIMEOUT_MS = 5000;
+    private static final int READ_TIMEOUT_MS = 60000;
     private static final int MUTATION_READ_TIMEOUT_MS = 120000;
 
     public Map<String, Object> getContext() throws Exception {
@@ -31,11 +31,18 @@ public class NexusApiClient {
     public Map<String, Object> openPendingCommit(
         Map<String, Object> commit, List<String> files, String workspaceId
     ) throws Exception {
+        return openPendingCommit(commit, files, workspaceId, null);
+    }
+
+    public Map<String, Object> openPendingCommit(
+        Map<String, Object> commit, List<String> files, String workspaceId, List<String> loadedFormats
+    ) throws Exception {
         Map<String, Object> body = new LinkedHashMap<String, Object>();
         body.put("commit_id", commit.get("commit_id"));
         body.put("project_id", commit.get("project_id"));
         body.put("workspace_id", workspaceId);
         body.put("files", files);
+        if (loadedFormats != null) body.put("loaded_formats", loadedFormats);
         return request("POST", "/commits/pending/retrieve", body);
     }
 
@@ -116,20 +123,42 @@ public class NexusApiClient {
     }
 
     public Map<String, Object> retrieve(int cadId, String workspaceId) throws Exception {
+        return retrieve(cadId, workspaceId, null);
+    }
+
+    public Map<String, Object> retrieve(int cadId, String workspaceId, List<String> loadedFormats) throws Exception {
         Map<String, Object> body = new LinkedHashMap<String, Object>();
         body.put("workspace_id", workspaceId);
         body.put("include_drawings", Boolean.TRUE);
         body.put("include_dependencies", Boolean.TRUE);
+        if (loadedFormats != null) body.put("loaded_formats", loadedFormats);
         return request("POST", "/cad/" + cadId + "/retrieve", body);
     }
 
     public Map<String, Object> retrieveDrawing(
         int modelCadId, int drawingCadId, String workspaceId
     ) throws Exception {
+        return retrieveDrawing(modelCadId, drawingCadId, workspaceId, null);
+    }
+
+    public Map<String, Object> retrieveDrawing(
+        int modelCadId, int drawingCadId, String workspaceId, List<String> loadedFormats
+    ) throws Exception {
         Map<String, Object> body = new LinkedHashMap<String, Object>();
         body.put("workspace_id", workspaceId);
         body.put("drawing_id", Integer.valueOf(drawingCadId));
+        if (loadedFormats != null) body.put("loaded_formats", loadedFormats);
         return request("POST", "/cad/" + modelCadId + "/retrieve", body);
+    }
+
+    public Map<String, Object> syncDrawingFormats(String workspaceId, String drawingPath,
+        List<Map<String, Object>> formats, List<String> loadedFormats) throws Exception {
+        Map<String, Object> body = new LinkedHashMap<String, Object>();
+        body.put("workspace_id", workspaceId);
+        body.put("drawing_path", drawingPath);
+        body.put("formats", formats);
+        body.put("loaded_formats", loadedFormats);
+        return request("POST", "/drawing-formats/sync", body);
     }
 
     public Map<String, Object> checkout(
@@ -139,12 +168,19 @@ public class NexusApiClient {
         String releasedItemRevision,
         boolean preserveLocalChanges
     ) throws Exception {
+        return checkout(cadId, workspaceId, reviseReleased, releasedItemRevision, preserveLocalChanges, null);
+    }
+
+    public Map<String, Object> checkout(int cadId, String workspaceId, boolean reviseReleased,
+        String releasedItemRevision, boolean preserveLocalChanges, List<String> loadedFormats
+    ) throws Exception {
         Map<String, Object> body = new LinkedHashMap<String, Object>();
         body.put("workspace_id", workspaceId);
         body.put("include_drawings", Boolean.TRUE);
         body.put("include_dependencies", Boolean.TRUE);
         body.put("revise_released", Boolean.valueOf(reviseReleased));
         body.put("preserve_local_changes", Boolean.valueOf(preserveLocalChanges));
+        if (loadedFormats != null) body.put("loaded_formats", loadedFormats);
         if (releasedItemRevision != null && releasedItemRevision.trim().length() > 0) {
             body.put("released_item_revision_code", releasedItemRevision.trim());
         }
@@ -169,12 +205,14 @@ public class NexusApiClient {
         String duplicateAction,
         List<Integer> batchCadDocumentIds
     ) throws Exception {
-        return checkinWithOutputs(cadId, workspaceId, path, note, targetCommitId, duplicateAction, batchCadDocumentIds, null);
+        return checkinWithOutputs(cadId, workspaceId, path, note, targetCommitId, duplicateAction, batchCadDocumentIds,
+            null, null, null, null);
     }
 
     public Map<String, Object> checkinWithOutputs(int cadId, String workspaceId, String path, String note,
         String targetCommitId, String duplicateAction, List<Integer> batchCadDocumentIds,
-        List<Map<String, Object>> outputs) throws Exception {
+        List<Map<String, Object>> outputs, List<String> acceptedMasterWarnings, List<Integer> checkoutItemIds,
+        Map<String, Object> formats) throws Exception {
         Map<String, Object> body = new LinkedHashMap<String, Object>();
         body.put("workspace_id", workspaceId);
         body.put("path", path == null ? "" : path);
@@ -183,15 +221,25 @@ public class NexusApiClient {
         body.put("duplicate_action", duplicateAction == null ? "error" : duplicateAction);
         body.put("batch_cad_document_ids", batchCadDocumentIds);
         if (outputs != null) body.put("generated_outputs", outputs);
+        if (formats != null) body.put("drawing_formats", formats);
+        if (checkoutItemIds != null) {
+            body.put("master_mode", Boolean.TRUE);
+            body.put("accepted_master_warnings", acceptedMasterWarnings);
+            body.put("checkout_item_ids", checkoutItemIds);
+        }
         return request("POST", "/cad/" + cadId + "/checkin", body);
     }
 
     public Map<String, Object> checkinPlan(
-        List<Integer> cadDocumentIds, String workspaceId
+        List<Integer> cadDocumentIds, String workspaceId, boolean masterMode, List<Integer> skippedCadIds
     ) throws Exception {
         Map<String, Object> body = new LinkedHashMap<String, Object>();
         body.put("cad_document_ids", cadDocumentIds);
         body.put("workspace_id", workspaceId == null ? "" : workspaceId);
+        if (masterMode) {
+            body.put("master_mode", Boolean.TRUE);
+            body.put("skipped_cad_document_ids", skippedCadIds);
+        }
         return request("POST", "/checkin/plan", body);
     }
 
