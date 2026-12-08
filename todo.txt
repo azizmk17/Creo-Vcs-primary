@@ -17,3 +17,5 @@ make flag if the user is connected and add disconnect button
 
 + add a silhouette to the balloon to know where to place it, like a border
 + place balloons expect placement and i select other sheet, error flags
+
++++ fix deliverable export naming and other things, spaces adn naming , if a model has multiple family table the user select which one 
