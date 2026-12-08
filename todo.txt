@@ -14,3 +14,5 @@ make flag if the user is connected and add disconnect button
 
 
 + master mode checkin and part exists in the commit choose ignore or replace
+
++add a silhouette to the balloon to know where to place it, like a border
