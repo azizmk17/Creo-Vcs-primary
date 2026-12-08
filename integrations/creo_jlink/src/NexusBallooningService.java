@@ -90,7 +90,7 @@ public final class NexusBallooningService {
                     } finally {
                         if (numbering.placed > 0) {
                             start.setText(String.valueOf(numbering.next));
-                            status.setText("Placed " + numbering.placed + " balloon(s) on sheet " + sheet + ".");
+                            status.setText("Placed " + numbering.placed + " balloon(s).");
                         }
                     }
                 } else {

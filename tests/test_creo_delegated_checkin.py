@@ -34,6 +34,7 @@ class DelegatedCheckinTests(unittest.TestCase):
         self.bom.checkout_part.side_effect = lambda item_id, **kw: self.item_locks.update({
             item_id: SimpleNamespace(user_id=kw["as_user_id"])})
         self.service = Mock()
+        self.service.commit_repository.get_pending_rows_by_base_filename.return_value = []
         self.service.user_service.get_user_by_username.return_value = self.designer
         self.service.user_service.get_all_users.return_value = [self.designer]
         self.service.commit_file.return_value = {"commit_id": "pending-1"}
@@ -97,6 +98,20 @@ class DelegatedCheckinTests(unittest.TestCase):
         self.submit()
         self.bom.checkout_pdm_cad_document.assert_not_called()
         self.service.commit_file.assert_called_once()
+
+    def test_master_mode_reviews_pending_duplicates_before_acquiring_checkout(self):
+        self.body["master_mode"] = True
+        self.service.commit_repository.get_pending_rows_by_base_filename.return_value = [
+            {"id": 21, "designer": 8, "commit_id": "existing-pending"},
+        ]
+        self.service.pending_replacement_reason.return_value = ""
+        plan = self.controller.delegated_checkin(self.body, plan_only=True)
+        self.assertEqual([{"file_name": "bracket.prt", "reason": "", "row_ids": [21]}], plan["pending_duplicates"])
+        self.assert_blocked("pending_file_conflict")
+        self.body["pending_replacements"] = {"bracket.prt": [21]}
+        self.submit()
+        self.assertEqual({"bracket.prt": [21]}, self.service.commit_file.call_args.kwargs["pending_replacements"])
+        self.assertEqual("existing-pending", self.service.commit_file.call_args.kwargs["target_commit_id"])
 
     def test_non_master_cannot_submit_or_list_designers(self):
         self.permission.user_has_permission.side_effect = lambda _user, permission, _project: permission != "merge"
@@ -304,6 +319,18 @@ class DelegatedCheckinTests(unittest.TestCase):
         self.submit()
         self.assertEqual([str(self.source.resolve())], self.service.commit_file.call_args.args[1])
         self.bom.checkout_pdm_cad_document.assert_called_once_with(1, as_user_id=8, explicit_item_checkout=True, checkout_related_drawings=False)
+
+    def test_master_mode_warns_only_about_dependencies_the_script_excludes(self):
+        self.body.update(
+            master_mode=True,
+            dependencies={"bracket.prt": ["explicit.prt", "automatic.prt"]},
+            skipped_file_names=["explicit.prt", "automatic.prt"],
+            explicit_skipped_file_names=["explicit.prt"],
+        )
+        plan = self.controller.delegated_checkin(self.body, plan_only=True)
+        self.assertEqual([1], plan["cad_document_ids"])
+        self.assertEqual(1, len(plan["master_warnings"]))
+        self.assertIn("automatic.prt", plan["master_warnings"][0])
 
     def test_skipped_drawing_owner_blocks_instead_of_overriding_skip(self):
         self.add_drawing()

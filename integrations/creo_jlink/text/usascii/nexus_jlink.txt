@@ -10,6 +10,34 @@ NexusConnectHelp
 Show the active Nexus user, product version, and CAD workspace
 #
 #
+NexusDisconnect
+Disconnect
+#
+#
+NexusDisconnectHelp
+Disconnect this Creo session from Nexus and turn off Master Mode
+#
+#
+NexusConnected
+Nexus: Connected
+#
+#
+NexusDisconnected
+Nexus: Disconnected
+#
+#
+NexusMasterModeOn
+Master Mode: ON
+#
+#
+NexusMasterModeOff
+Master Mode: OFF
+#
+#
+NexusSessionStatusHelp
+Show the Nexus connection and Master Mode state
+#
+#
 NexusMasterMode
 Toggle Master Mode
 #
@@ -172,6 +200,18 @@ Select a drawing object for balloon %0s. Press Esc to finish.
 #
 %CINexusBalloonAttachedPlacePrompt
 Click where to place attached balloon %0s. Middle-click, right-click, or press Esc to finish.
+#
+#
+%CINexusBalloonPlaceMultiSheetPrompt
+Click to place balloon %0s. Right-click or press Esc to choose a sheet. Middle-click to finish.
+#
+#
+%CINexusBalloonObjectMultiSheetPrompt
+Select a drawing object for balloon %0s. Press Esc to choose a sheet or finish.
+#
+#
+%CINexusBalloonAttachedMultiSheetPrompt
+Click where to place attached balloon %0s. Right-click or press Esc to choose a sheet. Middle-click to finish.
 #
 #
 NexusOpenDrawings

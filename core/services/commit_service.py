@@ -33,6 +33,7 @@ from utils import (
     ensure_dir_exists,
     safe_copy2,
     safe_exists,
+    safe_getsize,
     safe_isdir,
     safe_open,
     safe_rmtree,
@@ -111,7 +112,7 @@ class CommitService(BaseService):
     @staticmethod
     def _sha256(path: str) -> str:
         digest = hashlib.sha256()
-        with open(path, "rb") as handle:
+        with safe_open(path, "rb") as handle:
             for block in iter(lambda: handle.read(1024 * 1024), b""):
                 digest.update(block)
         return digest.hexdigest()
@@ -394,6 +395,19 @@ class CommitService(BaseService):
                 "a new commit for further changes; published snapshots cannot be replaced or extended."
             )
 
+    def pending_replacement_reason(self, base_file_name, pending_rows, designer_id, *, rework=False):
+        if rework or self.commit_repository.has_review_predecessor(
+            int(self.session.project_id), [row.get("commit_id") for row in pending_rows],
+        ):
+            return f"{base_file_name} is already submitted for review. Withdraw it before replacing it."
+        if any(int(row.get("designer") or 0) != int(designer_id) for row in pending_rows):
+            return f"The pending copy of {base_file_name} belongs to another designer."
+        try:
+            self._assert_master_submissions_mutable(row.get("commit_id") for row in pending_rows)
+        except ValueError as error:
+            return str(error)
+        return ""
+
     def _branch_checkout_context_for_file(self, filepath, filename, item_ids):
         """Authorize a CAD file from this user's active, checked-out Nexus workspace."""
         from core.services.nexus_history_service import NexusHistoryService
@@ -518,7 +532,7 @@ class CommitService(BaseService):
                     raise ValueError("Invalid generated output filename.")
             else:
                 safe_name = self._safe_attachment_name(item.get("filename") or source_path)
-            dest_name = f"{uuid.uuid4().hex[:8]}_{safe_name}"
+            dest_name = uuid.uuid4().hex[:16] + os.path.splitext(safe_name)[1][:12]
             dest_path = os.path.join(part_dir, dest_name)
             safe_copy2(source_path, dest_path)
             manifest_rows.append({
@@ -531,7 +545,7 @@ class CommitService(BaseService):
                 "filename": safe_name,
                 "stored_rel_path": os.path.relpath(dest_path, commit_user_dir),
                 "sha256": self._sha256(dest_path),
-                "size_bytes": os.path.getsize(dest_path),
+                "size_bytes": safe_getsize(dest_path),
                 "note": item.get("note") or "",
                 "revision": item.get("revision") or "",
                 "display_name": item.get("display_name") or f"{file_type} attachment",
@@ -574,6 +588,7 @@ class CommitService(BaseService):
         duplicate_action: str = "error",
         review_batch_cad_ids=(),
         allow_published_drawing_model: bool = False,
+        pending_replacements=None,
     ):
         if allow_published_drawing_model and not PermissionRepository().user_has_permission(
             int(self.session.user_id or 0), "merge", int(self.session.project_id)
@@ -629,6 +644,9 @@ class CommitService(BaseService):
         duplicate_action = str(duplicate_action or "error").strip().lower()
         if duplicate_action not in {"error", "replace", "skip"}:
             raise ValueError("Invalid pending-file conflict action.")
+        confirmed_replacements = {name.casefold(): set(row_ids)
+                                  for name, row_ids in (pending_replacements or {}).items()}
+        replaced_file_rows = {}
 
         if not uncommitted_parts:
             raise ValueError("No files staged for commit.")
@@ -672,32 +690,23 @@ class CommitService(BaseService):
             file_extension = os.path.splitext(clean_filename)[1].lstrip(".").lower()
             creo_file_version = get_version_number(filename)
             print(f"Base file name: {base_f_name}, Extension: {file_extension}")
-            if self.commit_repository.is_duplicate_commit(base_f_name, self.session.project_id):
+            confirmed_rows = confirmed_replacements.get(base_f_name.casefold())
+            if confirmed_rows is not None or self.commit_repository.is_duplicate_commit(base_f_name, self.session.project_id):
                 pending_rows = self.commit_repository.get_pending_rows_by_base_filename(
                     base_f_name, int(self.session.project_id)
                 )
+                current_row_ids = {int(row["id"]) for row in pending_rows}
+                if confirmed_rows is not None and current_row_ids != confirmed_rows:
+                    raise ValueError(f"The pending copy of {base_f_name} changed. Review the check-in again.")
                 if duplicate_action == "skip":
                     skipped_files.append(filename)
                     continue
-                blocked_reason = ""
-                if rework or self.commit_repository.has_review_predecessor(
-                    int(self.session.project_id), [row.get("commit_id") for row in pending_rows],
-                ):
-                    blocked_reason = (
-                        f"{base_f_name} is already submitted for review. Keep the staged copy or withdraw "
-                        "the submission before replacing it."
-                    )
-                elif any(int(row.get("designer") or 0) != int(designer_id) for row in pending_rows):
-                    blocked_reason = f"Pending commit for {base_f_name} belongs to another user and cannot be replaced."
-                else:
-                    try:
-                        self._assert_master_submissions_mutable(row.get("commit_id") for row in pending_rows)
-                    except ValueError as exc:
-                        blocked_reason = str(exc)
-                if duplicate_action != "replace":
+                blocked_reason = self.pending_replacement_reason(base_f_name, pending_rows, designer_id, rework=rework)
+                if duplicate_action != "replace" and confirmed_rows is None:
                     raise PendingCommitConflict(base_f_name, blocked_reason)
                 if blocked_reason:
                     raise ValueError(blocked_reason)
+                replaced_file_rows[base_f_name] = current_row_ids
 
             part_type = "Drw" if category == "DRAWING" else "Cad"
             cad_document = self.pdm_service.repo.get_cad_document_by_file(
@@ -1100,13 +1109,6 @@ class CommitService(BaseService):
                 for item in commit_plan
                 if item.get("cad_document_id") is not None
             }
-            self.snapshot_service.seal_pending_commit(
-                commit_dir,
-                int(self.session.project_id),
-                commit_id,
-                int(self.user_id),
-                baseline_by_cad_id=baselines,
-            )
             if resolved_issue_ids:
                 self.issue_service.link_to_commit_with_relation(
                     resolved_issue_ids,
@@ -1118,16 +1120,25 @@ class CommitService(BaseService):
                     for issue_id in resolved_issue_ids:
                         self.traceability_service.link_jira(issue_id, jira_key or "", jira_url or "")
 
-            if duplicate_action == "replace":
-                replaced_rows = []
-                for base_file_name in sorted({item["base_f_name"] for item in commit_plan}):
-                    replaced_rows.extend(
-                        self.commit_repository.delete_pending_rows_by_base_filename(
-                            base_file_name,
-                            int(self.session.project_id),
-                            exclude_row_ids=inserted_row_ids,
-                        )
-                    )
+            replaced_rows = []
+
+            def replace_rows(connection):
+                replaced_rows.extend(self.commit_repository.delete_replaced_pending_rows(
+                    replaced_file_rows, int(self.session.project_id),
+                    exclude_row_ids=inserted_row_ids, connection=connection,
+                ))
+
+            replacement_options = {}
+            if replaced_file_rows:
+                replacement_options = {
+                    "replaced_row_ids": {row_id for ids in replaced_file_rows.values() for row_id in ids},
+                    "replace_rows": replace_rows,
+                }
+            self.snapshot_service.seal_pending_commit(
+                commit_dir, int(self.session.project_id), commit_id, int(self.user_id),
+                baseline_by_cad_id=baselines, **replacement_options,
+            )
+            if replaced_rows:
                 retained_paths = {
                     os.path.normcase(os.path.abspath(item["dest_path"]))
                     for item in commit_plan
@@ -1355,6 +1366,29 @@ class CommitService(BaseService):
                 "from_status": result["from_status"],
                 "status": result["status"],
             },
+        )
+        return result
+
+    @require_permission("merge")
+    def revert_cad_submission(self, commit_id: str) -> dict:
+        result = self.commit_repository.revert_cad_submission(
+            commit_id, int(self.session.project_id), int(self.session.user_id),
+            "Reverted from Workflow Review.",
+        )
+        self.emit_project_event(
+            "cad.submission_reverted", entity_type="CAD_SUBMISSION",
+            entity_id=result["commit_id"], project_id=result["project_id"], payload=result,
+        )
+        return result
+
+    @require_permission("merge")
+    def dismiss_approved_queue_entry(self, commit_id: str) -> dict:
+        result = self.commit_repository.dismiss_approved_queue_entry(
+            commit_id, int(self.session.project_id), int(self.session.user_id),
+        )
+        self.emit_project_event(
+            "cad.approval_queue_dismissed", entity_type="CAD_SUBMISSION",
+            entity_id=result["commit_id"], project_id=result["project_id"], payload=result,
         )
         return result
 

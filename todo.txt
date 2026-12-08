@@ -13,9 +13,11 @@ make a flag if the master mode is active
 make flag if the user is connected and add disconnect button
 
 
-+ master mode checkin and part exists in the commit choose ignore or replace
++ master mode checkin and part exists in the commit choose ignore or replace -> done
 
-+ add a silhouette to the balloon to know where to place it, like a border
-+ place balloons expect placement and i select other sheet, error flags
++ add a silhouette to the balloon to know where to place it before click to the placement, like a border -> done
++ place balloons expect placement and i select other sheet, error flags -> bug no error but no change page
 
-+++ fix deliverable export naming and other things, spaces adn naming , if a model has multiple family table the user select which one 
++++ fix deliverable export naming and other things, spaces adn naming , if a model has multiple family table the user select which one -> done
+
+++drawing format

@@ -39,7 +39,7 @@ public final class NexusExportSettingsSmoke {
             String.class, String.class, String.class, File.class, infoType, drawingType);
         task.setAccessible(true);
         Object pdf = task.invoke(exporter, "PDF", null, "My Drawing.drw.7", "{NUMERO_ARTICLE}", ".pdf", new File(args[0]), info, drawing);
-        expect(((File) field(pdf.getClass(), "file").get(pdf)).getName(), "My Drawing.pdf");
+        expect(((File) field(pdf.getClass(), "file").get(pdf)).getName(), "My_Drawing.pdf");
         expect(field(pdf.getClass(), "revision").get(pdf), "D3");
         Object step = task.invoke(exporter, "STEP", null, "Part.prt", "{NUMERO_ARTICLE}", ".step", new File(args[0]), info, null);
         expect(((File) field(step.getClass(), "file").get(step)).getName(), "Part.step");
@@ -47,6 +47,25 @@ public final class NexusExportSettingsSmoke {
         settings.setProperty("preserveSourceNames", "false");
         pdf = task.invoke(exporter, "PDF", null, "My Drawing.drw", "{NUMERO_ARTICLE}-{DRAWING.REV_CODE}", ".pdf", new File(args[0]), info, drawing);
         expect(((File) field(pdf.getClass(), "file").get(pdf)).getName(), "P100-D3.pdf");
+        modelValues.put("NOM", "Base Plate");
+        modelValues.put("LOCATION", "Shop/Line");
+        modelValues.put("STATUS", "Review TBD");
+        modelValues.put("FINISH", "ZP");
+        settings.setProperty("filenamePrefix", "NX ");
+        settings.setProperty("filenameSuffix", " Final");
+        settings.setProperty("parameterFilterCount", "2");
+        settings.setProperty("parameterFilter.0.parameter", "MODEL.STATUS");
+        settings.setProperty("parameterFilter.0.match", "Contains");
+        settings.setProperty("parameterFilter.0.value", "TBD");
+        settings.setProperty("parameterFilter.0.action", "Ignore");
+        settings.setProperty("parameterFilter.1.parameter", "FINISH");
+        settings.setProperty("parameterFilter.1.match", "Equals");
+        settings.setProperty("parameterFilter.1.value", "ZP");
+        settings.setProperty("parameterFilter.1.action", "Replace");
+        settings.setProperty("parameterFilter.1.replacement", "Zinc Plated");
+        step = task.invoke(exporter, "STEP", null, "Part.prt",
+            "{NOM}-{LOCATION}-{STATUS}-{FINISH}-{LOCATION}", ".step", new File(args[0]), info, null);
+        expect(((File) field(step.getClass(), "file").get(step)).getName(), "NX_Base_Plate-Zinc_Plated_Final.step");
         settings.setProperty("revisionParameter", "DOES_NOT_EXIST");
         expect(NexusDeliverableExporter.configuredRevision(settings, drawingValues), "");
         settings.setProperty("revisionParameter", "");

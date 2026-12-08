@@ -16,6 +16,8 @@ import javax.swing.JOptionPane;
 
 import com.ptc.cipjava.jxthrowable;
 import com.ptc.pfc.pfcBase.ActionListener;
+import com.ptc.pfc.pfcCommand.CommandAccess;
+import com.ptc.pfc.pfcCommand.DefaultUICommandAccessListener;
 import com.ptc.pfc.pfcCommand.DefaultUICommandActionListener;
 import com.ptc.pfc.pfcCommand.UICommand;
 import com.ptc.pfc.pfcCommand.UICommandBracketListener;
@@ -302,6 +304,18 @@ public class NexusJLink {
         addCommand("NexusPDM.Connect", "NexusConnect", "NexusConnectHelp", new CommandAction() {
             public void run() throws Exception { connect(); }
         });
+        addSessionFlag("Connected", "NexusConnected", true, false);
+        addSessionFlag("Disconnected", "NexusDisconnected", false, false);
+        addSessionFlag("MasterModeOn", "NexusMasterModeOn", true, true);
+        addSessionFlag("MasterModeOff", "NexusMasterModeOff", false, true);
+        UICommand disconnectCommand = addCommand("NexusPDM.Disconnect", "NexusDisconnect", "NexusDisconnectHelp", new CommandAction() {
+            public void run() { disconnect(); }
+        });
+        disconnectCommand.AddActionListener(new DefaultUICommandAccessListener() {
+            public CommandAccess OnCommandAccess(boolean allowed) {
+                return connected ? CommandAccess.ACCESS_AVAILABLE : CommandAccess.ACCESS_UNAVAILABLE;
+            }
+        });
         addCommand("NexusPDM.MasterMode", "NexusMasterMode", "NexusMasterModeHelp", new CommandAction() {
             public void run() throws Exception { toggleMasterMode(); }
         });
@@ -354,13 +368,13 @@ public class NexusJLink {
                 if (!(model instanceof Model2D)) {
                     throw new IllegalStateException("Activate a Creo drawing before running Check Drawing.");
                 }
-                NexusDrawingCheck.run((Model2D) model, api);
+                NexusDrawingCheck.run((Model2D) model, connected ? api : null);
             }
         });
         addCommand("NexusPDM.DrawingCheckSettings", "NexusDrawingCheckSettings", "NexusDrawingCheckSettingsHelp", new CommandAction() {
             public void run() throws Exception {
                 Model model = currentOrActiveModel();
-                NexusDrawingCheckSettings.open(session, model instanceof Model2D ? (Model2D) model : null, api);
+                NexusDrawingCheckSettings.open(session, model instanceof Model2D ? (Model2D) model : null, connected ? api : null);
             }
         });
         addCommand("NexusPDM.DrawingValidation", "NexusDrawingValidation", "NexusDrawingValidationHelp", new CommandAction() {
@@ -369,7 +383,7 @@ public class NexusJLink {
                 if (!(model instanceof Model2D)) {
                     throw new IllegalStateException("Activate a Creo drawing before opening Drawing Validation.");
                 }
-                NexusDrawingValidation.open(session, (Model2D) model, api);
+                NexusDrawingValidation.open(session, (Model2D) model, connected ? api : null);
             }
         });
         addCommand("NexusPDM.Ballooning", "NexusBallooning", "NexusBallooningHelp", new CommandAction() {
@@ -380,11 +394,28 @@ public class NexusJLink {
         });
     }
 
-    private static void addCommand(
+    private static void addSessionFlag(String commandName, String labelKey, final boolean on, final boolean master)
+            throws jxthrowable {
+        UICommand command = session.UICreateCommand("NexusPDM." + commandName,
+            new CommandListener(new CommandAction() {
+                public void run() throws Exception { showConnectionStatus(); }
+            }, false));
+        command.AddActionListener(new DefaultUICommandAccessListener() {
+            public CommandAccess OnCommandAccess(boolean allowed) {
+                boolean active = master ? connected && masterModeEnabled : connected;
+                return active == on ? CommandAccess.ACCESS_AVAILABLE : CommandAccess.ACCESS_INVISIBLE;
+            }
+        });
+        command.Designate("nexus_jlink.txt", labelKey, "NexusSessionStatusHelp", "NexusSessionStatusHelp");
+        session.UIAddButton(command, "NexusPDM", null, labelKey, "NexusSessionStatusHelp", "nexus_jlink.txt");
+    }
+
+    private static UICommand addCommand(
         String commandName, String labelKey, String helpKey, CommandAction action
     ) throws jxthrowable {
         boolean connectionRequired = !"NexusPDM.Connect".equals(commandName)
             && !"NexusPDM.ExportSettings".equals(commandName)
+            && !"NexusPDM.Disconnect".equals(commandName)
             && !"NexusPDM.CheckDrawing".equals(commandName)
             && !"NexusPDM.DrawingCheckSettings".equals(commandName)
             && !"NexusPDM.DrawingValidation".equals(commandName)
@@ -397,6 +428,7 @@ public class NexusJLink {
         // from Creo's configured text/resource directories. Leaving the icon
         // unset makes Creo display the command label instead.
         if (!"NexusPDM.OpenDrawings".equals(commandName)
+            && !"NexusPDM.Disconnect".equals(commandName)
             && !"NexusPDM.PendingCommits".equals(commandName)
             && !"NexusPDM.ExportSettings".equals(commandName)
             && !"NexusPDM.CheckDrawing".equals(commandName)
@@ -411,6 +443,7 @@ public class NexusJLink {
         session.UIAddButton(
             command, "NexusPDM", null, labelKey, helpKey, "nexus_jlink.txt"
         );
+        return command;
     }
 
     private static void connect() throws Exception {
@@ -419,17 +452,50 @@ public class NexusJLink {
         connected = true;
         installMutationGuards();
         installCommandGuards();
+        showConnectionStatus(context);
+    }
+
+    private static void showConnectionStatus() throws Exception {
+        if (!connected) {
+            showConnectionStatus(null);
+            return;
+        }
+        showConnectionStatus(requireContext());
+    }
+
+    private static void showConnectionStatus(Map<String, Object> context) {
+        if (context == null) {
+            NexusDialogs.info("Nexus connection: Disconnected\nMaster Mode: OFF", "Nexus Session");
+            return;
+        }
         Map<String, Object> user = MiniJson.object(context.get("user"));
         Map<String, Object> project = MiniJson.object(context.get("project"));
         String workspaceText = selectedWorkspace == null
             ? "Not selected"
             : MiniJson.text(selectedWorkspace, "name") + "\n" + MiniJson.text(selectedWorkspace, "path");
         NexusDialogs.info(
-            "Connected to Nexus.\n\nUser: " + MiniJson.text(user, "username")
+            "Nexus connection: Connected\nMaster Mode: " + (masterModeEnabled ? "ON" : "OFF")
+                + "\n\nUser: " + MiniJson.text(user, "username")
                 + "\nProduct: " + projectLabel(project)
                 + "\nWorkspace: " + workspaceText,
             "Nexus PDM"
         );
+    }
+
+    private static void disconnect() {
+        clearConnection();
+        showConnectionStatus(null);
+    }
+
+    private static void clearConnection() {
+        connected = false;
+        clearMasterMode();
+        selectedWorkspace = null;
+        localDraftModels.clear();
+    }
+
+    static boolean isConnected() {
+        return connected;
     }
 
     private static void toggleMasterMode() throws Exception {
@@ -498,7 +564,15 @@ public class NexusJLink {
 
     private static Map<String, Object> requireContext() throws Exception {
         if (!connected) throw new IllegalStateException("Use Connect to Active Project before using Nexus commands.");
-        return verifyContext();
+        Map<String, Object> context;
+        try {
+            context = verifyContext();
+        } catch (Exception error) {
+            clearConnection();
+            throw error;
+        }
+        activeMasterMode(context);
+        return context;
     }
 
     private static Map<String, Object> verifyContext() throws Exception {
@@ -1160,7 +1234,7 @@ public class NexusJLink {
 
     static boolean beginBalloonEdit(Model drawing) throws Exception {
         requireNotPendingReviewModel(drawing);
-        return !connected || beginEditCommand();
+        return connected ? beginEditCommand() : resolveModelConflict(drawing, false);
     }
 
     static void beginModelRegeneration(Model model) {
@@ -1257,6 +1331,12 @@ public class NexusJLink {
         throws Exception {
         requireNotPendingReviewModel(model);
         if (model == null || api == null) return true;
+        if (!connected) {
+            if (NexusSaveGuard.isTrackedWorkspaceFile(model, model.GetFileName())) {
+                throw new IllegalStateException("Connect to Nexus before modifying managed CAD.");
+            }
+            return true;
+        }
         if (masterModeAllowsLocalEdit(model)) return true;
         if (isLocalDraftModel(model)) return true;
         Map<String, Object> status = resolveCadForModel(model);
@@ -2117,6 +2197,45 @@ public class NexusJLink {
         Set<String> localWarnings = new LinkedHashSet<String>();
         Map<String, Object> plan = planDelegatedCheckin(body, paths, dependencies, skippedNames,
             explicitSkippedNames, masterMode, localWarnings);
+        if (masterMode) {
+            Map<String, Object> replacements = new LinkedHashMap<String, Object>();
+            while (!MiniJson.array(plan.get("pending_duplicates")).isEmpty()) {
+                for (Object raw : MiniJson.array(plan.get("pending_duplicates"))) {
+                    Map<String, Object> duplicate = MiniJson.object(raw);
+                    String name = MiniJson.text(duplicate, "file_name").toLowerCase(java.util.Locale.ROOT);
+                    String reason = MiniJson.text(duplicate, "reason");
+                    Object[] actions = reason.isEmpty()
+                        ? new String[] {"Ignore", "Replace", "Cancel"}
+                        : new String[] {"Ignore", "Cancel"};
+                    Object choice = NexusDialogs.choose(name + " already has a pending copy."
+                        + (reason.isEmpty() ? "" : "\n\n" + reason),
+                        "Pending CAD Copy", actions, "Ignore");
+                    if ("Replace".equals(choice)) {
+                        replacements.put(name, duplicate.get("row_ids"));
+                    } else if ("Ignore".equals(choice)) {
+                        skippedNames.add(name);
+                        explicitSkippedNames.add(name);
+                        replacements.remove(name);
+                    } else return;
+                }
+                List<String> remaining = new ArrayList<String>();
+                for (String path : paths) {
+                    String name = logicalCreoFileName(path).toLowerCase(java.util.Locale.ROOT);
+                    if (!explicitSkippedNames.contains(name)) remaining.add(path);
+                }
+                paths = remaining;
+                if (paths.isEmpty()) {
+                    NexusDialogs.info("All selected CAD files were ignored.", "Nexus Check In");
+                    return;
+                }
+                body.put("paths", paths);
+                body.put("pending_replacements", replacements);
+                body.put("explicit_skipped_file_names", new ArrayList<String>(explicitSkippedNames));
+                localWarnings.clear();
+                plan = planDelegatedCheckin(body, paths, dependencies, skippedNames,
+                    explicitSkippedNames, true, localWarnings);
+            }
+        }
         List<String> masterWarnings = new ArrayList<String>();
         List<Object> acceptedWarnings = MiniJson.array(plan.get("master_warnings"));
         for (Object warning : acceptedWarnings) masterWarnings.add(String.valueOf(warning));
@@ -2179,6 +2298,9 @@ public class NexusJLink {
         if (masterMode) {
             Map<String, Object> refreshed = planDelegatedCheckin(body, finalPaths, dependencies, skippedNames,
                 explicitSkippedNames, true, localWarnings);
+            if (!MiniJson.array(refreshed.get("pending_duplicates")).isEmpty()) {
+                throw new IllegalStateException("A pending copy changed while Creo was saving. Reopen Check In to review it.");
+            }
             List<Object> currentWarnings = MiniJson.array(refreshed.get("master_warnings"));
             Set<String> newWarnings = new LinkedHashSet<String>();
             for (Object warning : currentWarnings) newWarnings.add(String.valueOf(warning));

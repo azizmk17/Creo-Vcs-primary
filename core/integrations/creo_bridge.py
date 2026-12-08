@@ -2113,6 +2113,14 @@ class CreoBridgeController:
             prepared = []
             seen = set()
             uses_published_drawing_model = False
+            duplicates = []
+            replacement_commits = set()
+            replacements = body.get("pending_replacements") or {}
+            if not isinstance(replacements, dict) or any(
+                not isinstance(ids, list) or not ids or not all(type(value) is int and value > 0 for value in ids)
+                for ids in replacements.values()
+            ):
+                raise BridgeApiError(400, "invalid_pending_replacements", "Review the pending copies again.")
             repo = self._pdm_service().repo
             for raw_path in paths:
                 source = Path(str(raw_path)).expanduser().resolve()
@@ -2132,12 +2140,27 @@ class CreoBridgeController:
                 if cad_id in seen:
                     raise BridgeApiError(409, "duplicate_identity", f"Select only one copy of {logical}.")
                 seen.add(cad_id)
+                if master_mode:
+                    pending_rows = service.commit_repository.get_pending_rows_by_base_filename(logical, project_id)
+                    if pending_rows:
+                        row_ids = [int(row["id"]) for row in pending_rows]
+                        if sorted(replacements.get(logical.casefold(), [])) != sorted(row_ids):
+                            duplicates.append({
+                                "file_name": logical, "row_ids": row_ids,
+                                "reason": service.pending_replacement_reason(logical, pending_rows, int(designer.id)),
+                            })
+                            continue
+                        replacement_commits.update(str(row.get("commit_id") or "") for row in pending_rows)
                 if str(document.get("lifecycle_state") or "WIP").upper() in {"RELEASED", "OBSOLETE"}:
                     raise BridgeApiError(409, "lifecycle_conflict", f"{logical} must be editable before submission.")
                 owner = document.get("checked_out_by")
                 if owner is not None and int(owner) != int(designer.id):
                     raise BridgeApiError(409, "not_checkout_owner", f"{logical} is checked out by a different designer.")
                 prepared.append((source, document))
+            if duplicates:
+                if plan_only:
+                    return {"master_mode_active": True, "pending_duplicates": duplicates}
+                raise BridgeApiError(409, "pending_file_conflict", "A pending copy changed. Review the check-in again.")
             for source, document in prepared:
                 if str(document.get("category") or "").upper() == "DRAWING":
                     owner_id = int(document.get("drawing_owner_cad_document_id") or 0)
@@ -2191,15 +2214,19 @@ class CreoBridgeController:
             if checkout_only:
                 return plan
             format_warnings = self._remember_checkin_formats(body, prepared)
+            target_commit_id = str(body.get("target_commit_id") or "").strip() or None
+            if target_commit_id is None and len(replacement_commits) == 1:
+                target_commit_id = next(iter(replacement_commits)) or None
             result = service.commit_file(
                 os.path.join(working_directory, "commits"),
                 [str(source) for source, _document in prepared],
                 str(designer.username), note,
                 datetime.now().strftime("Creo check-in %Y-%m-%d %H%M%S"),
-                target_commit_id=str(body.get("target_commit_id") or "").strip() or None,
+                target_commit_id=target_commit_id,
                 duplicate_action=str(body.get("duplicate_action") or "error"),
                 engineering_attachments=attachments,
                 allow_published_drawing_model=uses_published_drawing_model,
+                pending_replacements=replacements if master_mode else None,
             )
             service.emit_project_event(
                 "commit.staged_from_creo", entity_type="COMMIT", entity_id=result.get("commit_id"),
@@ -2443,7 +2470,7 @@ class CreoBridgeController:
                 }
                 conflicts.append(pending_conflict)
                 pending_actions = [
-                    self._conflict_action("SKIP_OBJECT", "Skip Object"),
+                    self._conflict_action("SKIP_OBJECT", "Ignore" if master_mode else "Skip Object"),
                     self._conflict_action("CANCEL", "Cancel"),
                 ]
                 default_action = "SKIP_OBJECT"
@@ -2451,10 +2478,11 @@ class CreoBridgeController:
                     pending_actions.insert(
                         0,
                         self._conflict_action(
-                            "REPLACE_PENDING", "Replace Pending Copy"
+                            "REPLACE_PENDING", "Replace" if master_mode else "Replace Pending Copy"
                         ),
                     )
-                    default_action = "REPLACE_PENDING"
+                    if not master_mode:
+                        default_action = "REPLACE_PENDING"
                 document = self._pdm_service().repo.get_cad_document(cad_document_id) or {}
                 pdm_conflicts.append(self._cad_conflict(
                     document,

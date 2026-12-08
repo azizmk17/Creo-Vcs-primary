@@ -391,6 +391,11 @@ public final class NexusDrawingExtractor {
         } catch (jxthrowable unavailable) {
             // The normalized token text remains available for matching.
         }
-        return result;
+        return normalizeDiameterSymbol(result);
+    }
+
+    static String normalizeDiameterSymbol(String text) {
+        // Creo's legacy symbol font encodes the diameter as Ctrl-A, n, Ctrl-B.
+        return text.replace("\001n\002", "\u2300").replace("^An^B", "\u2300");
     }
 }

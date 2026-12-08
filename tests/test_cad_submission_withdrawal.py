@@ -85,6 +85,25 @@ class CadSubmissionWithdrawalTests(unittest.TestCase):
                 0,
             )
 
+    def test_master_can_revert_another_designers_validated_submission(self):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.executescript("""
+                CREATE TABLE roles(id INTEGER PRIMARY KEY, name TEXT);
+                CREATE TABLE user_roles(user_id INTEGER, role_id INTEGER, project_id INTEGER);
+                INSERT INTO roles VALUES(1,'master');
+                INSERT INTO user_roles VALUES(8,1,3);
+                UPDATE commits SET status='Validated';
+            """)
+        with self.assertRaises(PermissionError):
+            self.repo.revert_cad_submission("batch-1", 3, 7)
+        result = self.repo.revert_cad_submission("batch-1", 3, 8)
+        self.assertEqual("Reverted", result["status"])
+        self.assertEqual(2, result["row_count"])
+        with sqlite3.connect(self.db_path) as conn:
+            self.assertEqual((8, "Validated", "Reverted"), conn.execute("""
+                SELECT actor_user_id,from_status,to_status FROM cad_submission_lifecycle_events
+            """).fetchone())
+
     def test_approved_or_mixed_group_cannot_be_withdrawn(self):
         with sqlite3.connect(self.db_path) as conn:
             conn.execute("UPDATE commits SET status='Approved' WHERE id=1")

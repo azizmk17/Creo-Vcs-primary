@@ -14,10 +14,17 @@ import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 
 import com.ptc.cipjava.jxthrowable;
+import com.ptc.pfc.pfcBase.LengthUnits;
+import com.ptc.pfc.pfcBase.LengthUnitType;
 import com.ptc.pfc.pfcBase.Point3D;
+import com.ptc.pfc.pfcBase.Transform3D;
+import com.ptc.pfc.pfcBase.Vector3D;
+import com.ptc.pfc.pfcDisplay.GraphicsMode;
+import com.ptc.pfc.pfcBase.StdColor;
 import com.ptc.pfc.pfcDetail.Attachment;
 import com.ptc.pfc.pfcDetail.Attachments;
 import com.ptc.pfc.pfcDetail.DetailItem;
+import com.ptc.pfc.pfcDetail.DetailEntityItem;
 import com.ptc.pfc.pfcDetail.DetailItems;
 import com.ptc.pfc.pfcDetail.DetailLeaders;
 import com.ptc.pfc.pfcDetail.DetailSymbolDefItem;
@@ -28,11 +35,19 @@ import com.ptc.pfc.pfcDetail.DetailVariantText;
 import com.ptc.pfc.pfcDetail.DetailVariantTexts;
 import com.ptc.pfc.pfcDetail.FreeAttachment;
 import com.ptc.pfc.pfcDetail.OffsetAttachment;
+import com.ptc.pfc.pfcDetail.SymbolDefAttachment;
 import com.ptc.pfc.pfcDetail.SymbolDefAttachmentType;
 import com.ptc.pfc.pfcDetail.SymbolDefAttachments;
 import com.ptc.pfc.pfcDetail.pfcDetail;
+import com.ptc.pfc.pfcExceptions.XToolkitAbort;
 import com.ptc.pfc.pfcExceptions.XToolkitBadInputs;
+import com.ptc.pfc.pfcExceptions.XToolkitGeneralError;
+import com.ptc.pfc.pfcExceptions.XToolkitMsgUserQuit;
 import com.ptc.pfc.pfcExceptions.XToolkitNotFound;
+import com.ptc.pfc.pfcExceptions.XToolkitUserAbort;
+import com.ptc.pfc.pfcGeometry.ArcDescriptor;
+import com.ptc.pfc.pfcGeometry.CircleDescriptor;
+import com.ptc.pfc.pfcGeometry.CurveDescriptor;
 import com.ptc.pfc.pfcModel.Model;
 import com.ptc.pfc.pfcModel2D.Model2D;
 import com.ptc.pfc.pfcModelItem.ModelItem;
@@ -45,6 +60,7 @@ import com.ptc.pfc.pfcSelect.pfcSelect;
 import com.ptc.pfc.pfcSession.MouseButton;
 import com.ptc.pfc.pfcSession.MouseStatus;
 import com.ptc.pfc.pfcSession.Session;
+import com.ptc.pfc.pfcSheet.SheetInfo;
 import com.ptc.pfc.pfcView2D.View2D;
 import com.ptc.pfc.pfcWindow.Window;
 
@@ -54,7 +70,8 @@ final class NexusBalloonEdits {
     private static final double POSITION_TOLERANCE = 0.01;
     private final Session session;
     private final Model2D drawing;
-    private final int sheet;
+    private int sheet;
+    private boolean importedSymbol;
 
     NexusBalloonEdits(Session session, Model2D drawing, int sheet) {
         this.session = session;
@@ -78,8 +95,13 @@ final class NexusBalloonEdits {
             }
         }
         DetailSymbolDefItem definition = null;
-        boolean authorized = false;
+        if (!NexusJLink.beginBalloonEdit(drawing)) return;
+        int startingPlacements = numbering.placed;
+        BalloonOutline outline = null;
+        int outlineSheet = 0;
         try {
+            definition = loadSymbol(symbolFile);
+            requireFreeSymbol(definition);
             while (true) {
                 while (numbering.next <= Integer.MAX_VALUE && used.contains(Integer.valueOf((int) numbering.next))) {
                     numbering.next += numbering.step;
@@ -88,44 +110,287 @@ final class NexusBalloonEdits {
                     throw new IllegalArgumentException("There are no remaining numbers in this sequence.");
                 }
                 String number = numbering.label();
-                Attachment attachment = attachToObject ? pickObject(number) : pickFree(number);
-                if (attachment == null) break;
-                if (!authorized) {
-                    if (!NexusJLink.beginBalloonEdit(drawing)) return;
-                    authorized = true;
-                    definition = loadSymbol(symbolFile);
+                if (outlineSheet != sheet) {
+                    outline = measureOutline(definition, number);
+                    outlineSheet = sheet;
                 }
-                createBalloon(definition, attachment, number);
+                int sheetCount = drawing.GetNumberOfSheets();
+                PlacementPick pick;
+                try {
+                    pick = pickPlacement(number, outline, attachToObject, sheetCount > 1);
+                } catch (XToolkitAbort | XToolkitMsgUserQuit | XToolkitUserAbort canceled) {
+                    pick = PlacementPick.CHOOSE_SHEET;
+                } catch (jxthrowable error) {
+                    if (activeDrawingSheet() == sheet) throw error;
+                    pick = PlacementPick.STOP;
+                }
+                int currentSheet = activeDrawingSheet();
+                if (currentSheet <= 0) break;
+                if (currentSheet != sheet) {
+                    sheet = currentSheet;
+                    continue;
+                }
+                if (pick == PlacementPick.CHOOSE_SHEET && sheetCount > 1) {
+                    int nextSheet = choosePlacementSheet(sheetCount);
+                    if (nextSheet == 0) break;
+                    // Creo ignores sheet-tab commands while a drawing pick is in progress.
+                    if (nextSheet != sheet) {
+                        drawing.SetCurrentSheetNumber(nextSheet);
+                        sheet = drawing.GetCurrentSheetNumber();
+                    }
+                    continue;
+                }
+                if (pick.attachment == null) break;
+                createBalloon(definition, pick.attachment, number);
                 numbering.recordPlacement();
             }
         } finally {
-            if (authorized) NexusJLink.endEditCommand();
+            try {
+                if (importedSymbol && definition != null && numbering.placed == startingPlacements) definition.Delete();
+            } finally {
+                NexusJLink.endEditCommand();
+            }
         }
     }
 
-    private Attachment pickFree(String number) throws Exception {
-        Point3D position = pickPosition("NexusBalloonPlacePrompt", number);
-        return position == null ? null : pfcDetail.FreeAttachment_Create(position);
+    private PlacementPick pickPlacement(String number, BalloonOutline outline, boolean attachToObject,
+            boolean multipleSheets) throws Exception {
+        Selection selected = null;
+        String prompt = multipleSheets ? "NexusBalloonPlaceMultiSheetPrompt" : "NexusBalloonPlacePrompt";
+        if (attachToObject) {
+            NexusBallooningService.prompt(session, multipleSheets
+                ? "NexusBalloonObjectMultiSheetPrompt" : "NexusBalloonObjectPrompt", number);
+            SelectionOptions options = pfcSelect.SelectionOptions_Create("dimension,ref_dim,any_note,dtl_symbol,edge,curve,point,surface");
+            options.SetMaxNumSels(Integer.valueOf(1));
+            Selections selections = session.Select(options, null);
+            if (activeDrawingSheet() != sheet) return PlacementPick.STOP;
+            if (selections == null || selections.getarraysize() == 0) return PlacementPick.CHOOSE_SHEET;
+            selected = selections.get(0);
+            prompt = multipleSheets ? "NexusBalloonAttachedMultiSheetPrompt" : "NexusBalloonAttachedPlacePrompt";
+        }
+        MouseStatus pick = pickPosition(prompt, number, outline);
+        if (pick == null || activeDrawingSheet() != sheet) return PlacementPick.STOP;
+        MouseButton button = pick.GetSelectedButton();
+        if (button == MouseButton.MOUSE_BTN_RIGHT) return PlacementPick.CHOOSE_SHEET;
+        if (button != MouseButton.MOUSE_BTN_LEFT && button != MouseButton.MOUSE_BTN_LEFT_DOUBLECLICK) {
+            return PlacementPick.STOP;
+        }
+        Point3D position = pick.GetPosition();
+        if (position == null) return PlacementPick.STOP;
+        Attachment attachment = attachToObject ? pfcDetail.OffsetAttachment_Create(selected, position)
+            : pfcDetail.FreeAttachment_Create(position);
+        return new PlacementPick(attachment);
     }
 
-    private Attachment pickObject(String number) throws Exception {
-        NexusBallooningService.prompt(session, "NexusBalloonObjectPrompt", number);
-        SelectionOptions options = pfcSelect.SelectionOptions_Create("dimension,ref_dim,any_note,dtl_symbol,edge,curve,point,surface");
-        options.SetMaxNumSels(Integer.valueOf(1));
-        Selections selections = session.Select(options, null);
-        if (selections == null || selections.getarraysize() == 0) return null;
-        requireActiveSheet();
-        Selection selected = selections.get(0);
-        Point3D position = pickPosition("NexusBalloonAttachedPlacePrompt", number);
-        return position == null ? null : pfcDetail.OffsetAttachment_Create(selected, position);
-    }
-
-    private Point3D pickPosition(String message, String number) throws Exception {
+    private MouseStatus pickPosition(String message, String number, BalloonOutline outline) throws Exception {
         NexusBallooningService.prompt(session, message, number);
-        MouseStatus pick = session.UIGetNextMousePick(null);
-        if (pick == null || pick.GetSelectedButton() != MouseButton.MOUSE_BTN_LEFT) return null;
-        requireActiveSheet();
-        return pick.GetPosition();
+        if (outline != null) {
+            try { return pickWithOutline(outline); }
+            catch (XToolkitGeneralError unavailable) {
+                if (activeDrawingSheet() != sheet) return null;
+            }
+        }
+        return session.UIGetNextMousePick(null);
+    }
+
+    private int choosePlacementSheet(int sheetCount) {
+        JComboBox<String> sheets = new JComboBox<String>();
+        for (int number = 1; number <= sheetCount; number++) sheets.addItem("Sheet " + number);
+        sheets.setSelectedIndex(sheet - 1);
+        String resume = "Resume Placement";
+        JOptionPane pane = new JOptionPane(new Object[] {"Choose a drawing sheet", sheets},
+            JOptionPane.PLAIN_MESSAGE, JOptionPane.DEFAULT_OPTION, null,
+            new Object[] {resume, "Finish"}, resume);
+        return resume.equals(NexusDialogs.show(pane, "Balloon Placement")) ? sheets.getSelectedIndex() + 1 : 0;
+    }
+
+    private static final class PlacementPick {
+        static final PlacementPick STOP = new PlacementPick(null);
+        static final PlacementPick CHOOSE_SHEET = new PlacementPick(null);
+        final Attachment attachment;
+
+        PlacementPick(Attachment attachment) { this.attachment = attachment; }
+    }
+
+    private BalloonOutline measureOutline(DetailSymbolDefItem definition, String number) throws Exception {
+        BalloonOutline fallback = outlineFromDefinition(definition);
+        Point3D anchor = point(500, 500, 0);
+        DetailSymbolInstInstructions instructions = balloonInstructions(
+            definition, pfcDetail.FreeAttachment_Create(anchor), number
+        );
+        DetailSymbolInstItem sample;
+        try {
+            sample = (DetailSymbolInstItem) drawing.CreateDetailItem(instructions);
+        } catch (XToolkitGeneralError | XToolkitBadInputs unavailable) {
+            return fallback;
+        }
+        if (sample == null) return fallback;
+        try {
+            DetailSymbolInstInstructions placed = sample.GetInstructions(true);
+            try {
+                DetailItems entities = definition.ListDetailItems(DetailType.DETAIL_ENTITY);
+                Point3D center = null;
+                double radius = 0;
+                for (int index = 0; entities != null && index < entities.getarraysize(); index++) {
+                    DetailItem item = entities.get(index);
+                    if (!(item instanceof DetailEntityItem)) continue;
+                    CurveDescriptor geometry = ((DetailEntityItem) item).GetInstructions().GetGeometry();
+                    if (geometry instanceof CircleDescriptor) {
+                        CircleDescriptor circle = (CircleDescriptor) geometry;
+                        if (circle.GetRadius() <= radius) continue;
+                        radius = circle.GetRadius();
+                        center = circle.GetCenter();
+                    } else if (geometry instanceof ArcDescriptor) {
+                        ArcDescriptor arc = (ArcDescriptor) geometry;
+                        if (arc.GetRadius() <= radius) continue;
+                        radius = arc.GetRadius();
+                        center = arc.GetCenter();
+                    }
+                }
+                Transform3D transform = center == null ? null : placed.GetCurrentTransform();
+                if (transform != null) {
+                    Point3D screenCenter = transform.TransformPoint(center);
+                    Point3D screenEdge = transform.TransformPoint(point(center.get(0) + radius, center.get(1), center.get(2)));
+                    double screenRadius = distance(screenCenter, screenEdge);
+                    if (usableScreenRadius(screenRadius)) {
+                        Point3D symbolAnchor = freeAnchor(definition);
+                        if (symbolAnchor == null) return new BalloonOutline(0, 0, screenRadius);
+                        Point3D screenAnchor = transform.TransformPoint(symbolAnchor);
+                        double offsetX = screenCenter.get(0) - screenAnchor.get(0);
+                        double offsetY = screenCenter.get(1) - screenAnchor.get(1);
+                        if (Math.hypot(offsetX, offsetY) < 500) {
+                            return new BalloonOutline(offsetX, offsetY, screenRadius);
+                        }
+                    }
+                }
+            } catch (jxthrowable unavailable) {
+                // Some symbols expose only the scaled instance height.
+            }
+            Double height = placed.GetScaledHeight();
+            double radius = height == null ? 0 : screenRadiusFromHeight(height.doubleValue());
+            return usableScreenRadius(radius) ? new BalloonOutline(0, 0, radius) : fallback;
+        } catch (jxthrowable unavailable) {
+            return fallback;
+        } finally {
+            sample.Delete();
+        }
+    }
+
+    private BalloonOutline outlineFromDefinition(DetailSymbolDefItem definition) {
+        try {
+            SheetInfo info = drawing.GetSheetInfo(sheet);
+            LengthUnits units = info == null ? null : info.GetUnits();
+            double height = definition.GetInstructions().GetScaledHeight() * sheetUnitsPerInch(units);
+            double radius = screenRadiusFromHeight(height);
+            if (usableScreenRadius(radius)) return new BalloonOutline(0, 0, radius);
+        } catch (jxthrowable unavailable) {
+            // Keep the placement marker visible even if Creo withholds the nominal size.
+        }
+        return new BalloonOutline(0, 0, 14);
+    }
+
+    private double screenRadiusFromHeight(double height) throws jxthrowable {
+        Transform3D transform = drawing.GetSheetTransform(sheet);
+        if (transform == null) return 0;
+        double unitsPerScreenPoint = distance(transform.TransformPoint(point(0, 0, 0)),
+            transform.TransformPoint(point(1, 0, 0)));
+        return height / unitsPerScreenPoint / 2.0;
+    }
+
+    private static double sheetUnitsPerInch(LengthUnits units) throws jxthrowable {
+        LengthUnitType type = units == null ? null : units.GetType();
+        if (type == LengthUnitType.LENGTHUNIT_INCH) return 1.0;
+        if (type == LengthUnitType.LENGTHUNIT_FOOT) return 1.0 / 12.0;
+        if (type == LengthUnitType.LENGTHUNIT_MILE) return 1.0 / 63360.0;
+        if (type == LengthUnitType.LENGTHUNIT_MM) return 25.4;
+        if (type == LengthUnitType.LENGTHUNIT_CM) return 2.54;
+        if (type == LengthUnitType.LENGTHUNIT_M) return 0.0254;
+        if (type == LengthUnitType.LENGTHUNIT_MCM) return 25400.0;
+        if (type == LengthUnitType.LENGTHUNIT_NM) return 25400000.0;
+        if (type == LengthUnitType.LENGTHUNIT_KM) return 0.0000254;
+        return Double.NaN;
+    }
+
+    private static Point3D freeAnchor(DetailSymbolDefItem definition) throws jxthrowable {
+        SymbolDefAttachments attachments = definition.GetInstructions().GetAttachments();
+        for (int index = 0; attachments != null && index < attachments.getarraysize(); index++) {
+            SymbolDefAttachment attachment = attachments.get(index);
+            if (attachment.GetType() == SymbolDefAttachmentType.SYMDEFATTACH_FREE) return attachment.GetAttachmentPoint();
+        }
+        return null;
+    }
+
+    private static boolean usableScreenRadius(double value) {
+        return value >= 1 && value < 500;
+    }
+
+    private static double distance(Point3D first, Point3D second) throws jxthrowable {
+        return Math.hypot(first.get(0) - second.get(0), first.get(1) - second.get(1));
+    }
+
+    private MouseStatus pickWithOutline(BalloonOutline outline) throws jxthrowable {
+        GraphicsMode priorMode = session.GetCurrentGraphicsMode();
+        StdColor priorColor = session.GetCurrentGraphicsColor();
+        Window window = session.GetCurrentWindow();
+        Vector3D[] arcDirections = new Vector3D[] {
+            direction(1, 0), direction(0, 1), direction(-1, 0), direction(0, -1)
+        };
+        Point3D preview = null;
+        try {
+            session.SetCurrentGraphicsMode(GraphicsMode.DRAW_GRAPHICS_NORMAL);
+            session.SetCurrentGraphicsColor(StdColor.COLOR_HIGHLIGHT);
+            while (activeDrawingSheet() == sheet) {
+                MouseStatus pick = session.UIGetCurrentMouseStatus(false);
+                if (pick == null || activeDrawingSheet() != sheet) return null;
+                MouseButton button = pick.GetSelectedButton();
+                if (button == MouseButton.MOUSE_BTN_LEFT || button == MouseButton.MOUSE_BTN_LEFT_DOUBLECLICK
+                        || button == MouseButton.MOUSE_BTN_MIDDLE || button == MouseButton.MOUSE_BTN_RIGHT) {
+                    return pick;
+                }
+                Point3D mouse = pick.GetPosition();
+                if (mouse == null) continue;
+                if (preview != null && window != null) window.Repaint();
+                preview = point(mouse.get(0) + outline.offsetX, mouse.get(1) + outline.offsetY, mouse.get(2));
+                for (int index = 0; index < arcDirections.length; index++) {
+                    session.DrawArc2D(preview, outline.radius, arcDirections[index],
+                        arcDirections[(index + 1) % arcDirections.length]);
+                }
+                session.FlushCurrentWindow();
+            }
+            return null;
+        } finally {
+            try {
+                if (preview != null && window != null && activeDrawingSheet() == sheet) {
+                    window.Repaint();
+                    session.FlushCurrentWindow();
+                }
+            } catch (jxthrowable ignored) {
+                // A redraw may invalidate the temporary graphics during a sheet switch.
+            } finally {
+                try { session.SetCurrentGraphicsMode(priorMode); }
+                finally { session.SetCurrentGraphicsColor(priorColor); }
+            }
+        }
+    }
+
+    private static Vector3D direction(double x, double y) throws jxthrowable {
+        Vector3D vector = Vector3D.create();
+        vector.set(0, x);
+        vector.set(1, y);
+        vector.set(2, 0.0);
+        return vector;
+    }
+
+    private static final class BalloonOutline {
+        final double offsetX;
+        final double offsetY;
+        final double radius;
+
+        BalloonOutline(double offsetX, double offsetY, double radius) {
+            this.offsetX = offsetX;
+            this.offsetY = offsetY;
+            this.radius = radius;
+        }
     }
 
     int align(boolean vertically) throws Exception {
@@ -277,7 +542,7 @@ final class NexusBalloonEdits {
         DetailItems definitions = listItems(DetailType.DETAIL_SYM_DEFINITION, null);
         for (int index = 0; definitions != null && index < definitions.getarraysize(); index++) {
             DetailSymbolDefItem definition = (DetailSymbolDefItem) definitions.get(index);
-            if (name.equalsIgnoreCase(definition.GetInstructions().GetName())) return requireFreeSymbol(definition);
+            if (name.equalsIgnoreCase(definition.GetInstructions().GetName())) return definition;
         }
         if (!file.isFile() && (version != null || !hasVersionedSymbol(file))) {
             throw new IllegalArgumentException("Cannot find the balloon symbol at " + file.getPath() + ".");
@@ -302,7 +567,8 @@ final class NexusBalloonEdits {
                 session.SetConfigOption("pro_symbol_dir", original);
             }
         }
-        return requireFreeSymbol(definition);
+        importedSymbol = true;
+        return definition;
     }
 
     private static boolean hasVersionedSymbol(File file) {
@@ -326,13 +592,19 @@ final class NexusBalloonEdits {
         throw new IllegalArgumentException("This symbol must support free placement on a drawing sheet.");
     }
 
-    private void createBalloon(DetailSymbolDefItem definition, Attachment attachment, String number) throws Exception {
+    private DetailSymbolInstInstructions balloonInstructions(DetailSymbolDefItem definition, Attachment attachment, String number)
+            throws jxthrowable {
         DetailSymbolInstInstructions instructions = pfcDetail.DetailSymbolInstInstructions_Create(definition);
         instructions.SetAttachOnDefType(SymbolDefAttachmentType.SYMDEFATTACH_FREE);
         replaceItemAttachment(instructions, attachment);
         DetailVariantTexts values = DetailVariantTexts.create();
         values.insert(0, pfcDetail.DetailVariantText_Create(NUMBER_PROMPT, number));
         instructions.SetTextValues(values);
+        return instructions;
+    }
+
+    private void createBalloon(DetailSymbolDefItem definition, Attachment attachment, String number) throws Exception {
+        DetailSymbolInstInstructions instructions = balloonInstructions(definition, attachment, number);
         DetailSymbolInstItem balloon;
         try {
             balloon = (DetailSymbolInstItem) drawing.CreateDetailItem(instructions);
@@ -445,11 +717,16 @@ final class NexusBalloonEdits {
     }
 
     private void requireActiveSheet() throws jxthrowable {
-        Model active = session.GetCurrentModel();
-        if (!(active instanceof Model2D) || !drawing.GetFileName().equalsIgnoreCase(active.GetFileName())
-                || drawing.GetCurrentSheetNumber() != sheet) {
+        if (activeDrawingSheet() != sheet) {
             throw new IllegalArgumentException("Return to the original drawing sheet and try again.");
         }
+    }
+
+    private int activeDrawingSheet() throws jxthrowable {
+        Model active = session.GetCurrentModel();
+        if (active == null) active = session.GetActiveModel();
+        return active instanceof Model2D && drawing.GetFileName().equalsIgnoreCase(active.GetFileName())
+            ? drawing.GetCurrentSheetNumber() : 0;
     }
 
     private static final class BalloonChoice {

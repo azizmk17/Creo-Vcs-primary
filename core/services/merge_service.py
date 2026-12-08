@@ -34,6 +34,7 @@ from utils import (
     get_next_version_number,
     safe_copy2,
     safe_exists,
+    safe_isfile,
     safe_isdir,
     safe_listdir,
     safe_move,
@@ -204,7 +205,8 @@ class MergeService(BaseService):
         safe_copy2(source_path, destination)
         return destination
 
-    def _process_commit_attachments(self, commit_dir: str, commit_id: str, project_id: int | None) -> list[int]:
+    @staticmethod
+    def _read_commit_attachments(commit_dir: str):
         from core.services.commit_snapshot_service import _digest
 
         if not commit_dir:
@@ -217,20 +219,34 @@ class MergeService(BaseService):
         with safe_open(manifest_path, "r", encoding="utf-8") as handle:
             manifest = json.load(handle) or {}
 
+        root = os.path.realpath(long_path(commit_dir))
+        prepared = []
+        for item in manifest.get("attachments") or []:
+            part_id = int(item.get("part_id") or 0)
+            source_path = os.path.realpath(os.path.join(root, item.get("stored_rel_path") or ""))
+            name = str(item.get("filename") or os.path.basename(source_path))
+            try:
+                inside_root = os.path.commonpath((root, source_path)) == root
+            except ValueError:
+                inside_root = False
+            if not part_id or not inside_root:
+                raise ValueError(f"Invalid engineering attachment reference: {name}")
+            if not safe_isfile(source_path):
+                raise FileNotFoundError(f"Cannot vault engineering attachment; file is missing: {name}")
+            if item.get("sha256") and _digest(source_path) != item["sha256"]:
+                raise ValueError("The submitted engineering attachment has changed: " + name)
+            prepared.append((item, part_id, source_path))
+        return prepared
+
+    def _process_commit_attachments(self, commit_dir: str, commit_id: str, project_id: int | None, *, prepared=None) -> list[int]:
+        prepared = self._read_commit_attachments(commit_dir) if prepared is None else prepared
+        if not prepared:
+            return []
+        attachment_dir = os.path.join(commit_dir, "_engineering_attachments")
         changed_part_ids = []
         linked_issue_ids = self.traceability_service.linked_issue_ids_for_commit(commit_id)
         project_version_label = self._project_version_label(project_id)
-        for item in manifest.get("attachments") or []:
-            part_id = int(item.get("part_id") or 0)
-            root = os.path.realpath(commit_dir)
-            source_path = os.path.realpath(os.path.join(root, item.get("stored_rel_path") or ""))
-            if (not part_id or os.path.commonpath((root, source_path)) != root
-                    or not os.path.isfile(source_path)):
-                raise ValueError(
-                    f"Cannot vault engineering attachment; file is missing: {os.path.basename(source_path)}"
-                )
-            if item.get("sha256") and _digest(source_path) != item["sha256"]:
-                raise ValueError("The submitted engineering attachment has changed: " + os.path.basename(source_path))
+        for item, part_id, source_path in prepared:
             file_type = str(item.get("file_type") or "").strip().upper()
             file_role = str(item.get("file_role") or "").strip() or (
                 "exported_pdf" if file_type == "PDF"
@@ -806,6 +822,8 @@ class MergeService(BaseService):
                 approver_id,
                 allow_submitter=can_approve_own_submission,
             )
+        attachment_commit_dir = self._commit_group_dir(first) if process_attachments and not already_completed else ""
+        prepared_attachments = self._read_commit_attachments(attachment_commit_dir)
         plan = None
         snapshot_records = None
 
@@ -913,7 +931,7 @@ class MergeService(BaseService):
             attachment_part_ids = []
             if process_attachments:
                 attachment_part_ids = self._process_commit_attachments(
-                    self._commit_group_dir(commit_data[0]), logical_id, project_id
+                    attachment_commit_dir, logical_id, project_id, prepared=prepared_attachments,
                 )
             from core.services.cad_workspace_service import CadWorkspaceService
             effects = CadWorkspaceService().process_pending_approval_releases(

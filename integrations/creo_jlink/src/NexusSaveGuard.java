@@ -52,6 +52,13 @@ public class NexusSaveGuard extends DefaultUICommandBracketListener {
         if (fileName == null || fileName.trim().length() == 0) {
             return;
         }
+        if (!NexusJLink.isConnected()) {
+            if (isTrackedWorkspaceFile(model, fileName)) {
+                NexusDialogs.warningLater("Connect to Nexus before modifying managed CAD.", "Nexus PDM");
+                XCancelProEAction.Throw();
+            }
+            return;
+        }
 
         boolean block = false;
         boolean conflictHandled = false;
@@ -132,7 +139,7 @@ public class NexusSaveGuard extends DefaultUICommandBracketListener {
         }
     }
 
-    private File modelOrigin(Model model) {
+    private static File modelOrigin(Model model) {
         try {
             String value = model == null ? "" : model.GetOrigin();
             if (value == null || value.trim().length() == 0) {
@@ -148,7 +155,7 @@ public class NexusSaveGuard extends DefaultUICommandBracketListener {
         }
     }
 
-    private boolean isTrackedWorkspaceFile(Model model, String fileName) {
+    static boolean isTrackedWorkspaceFile(Model model, String fileName) {
         File origin = modelOrigin(model);
         File directory = origin;
         if (directory == null) {

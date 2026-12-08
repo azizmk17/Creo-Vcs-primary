@@ -1,6 +1,7 @@
 from core.models.commit_model import Commit
 from datetime import datetime
 from config import DB_NAME
+from core.repositories.permission_repository import PermissionRepository
 import sqlite3
 from contextlib import nullcontext
 
@@ -499,8 +500,18 @@ class CommitRepository:
             active += """ OR (c.status='Approved' AND EXISTS (
                 SELECT 1 FROM cad_submission_approvals a
                 WHERE a.project_id=c.project_id AND a.commit_id=c.commit_id
+                  AND a.rowid=(SELECT MAX(latest.rowid) FROM cad_submission_approvals latest
+                               WHERE latest.project_id=c.project_id AND latest.commit_id=c.commit_id)
                   AND a.status NOT IN ('COMPLETED','REJECTED','WITHDRAWN')
-            ))"""
+            )"""
+            if conn.execute("""
+                SELECT 1 FROM sqlite_master WHERE type='table' AND name='cad_submission_lifecycle_events'
+            """).fetchone():
+                active += """ AND NOT EXISTS (
+                SELECT 1 FROM cad_submission_lifecycle_events e
+                WHERE e.project_id=c.project_id AND e.commit_id=c.commit_id AND e.to_status='Queue Dismissed'
+                )"""
+            active += ")"
         return active
 
     def approval_needs_retry(self, project_id, commit_id):
@@ -541,30 +552,33 @@ class CommitRepository:
             ).fetchall()
             return [dict(row) for row in rows]
 
-    def delete_pending_rows_by_base_filename(
+    def delete_replaced_pending_rows(
         self,
-        base_file_name: str,
+        replacements: dict,
         project_id: int,
         *,
         exclude_row_ids=None,
+        connection=None,
     ) -> list[dict]:
         """Delete replaced pending rows while preserving newly inserted rows."""
         excluded = {
             int(value) for value in (exclude_row_ids or []) if value is not None
         }
-        with self.get_conn() as conn:
-            rows = conn.execute(
-                """
-                SELECT c.*, u.username AS designer_name
-                FROM commits c
-                LEFT JOIN users u ON u.id=c.designer
-                WHERE lower(c.base_file_name)=lower(?)
-                  AND c.status='Pending' AND c.project_id=?
-                ORDER BY c.id
-                """,
-                (str(base_file_name), int(project_id)),
-            ).fetchall()
-            removed = [dict(row) for row in rows if int(row["id"]) not in excluded]
+        with (self.get_conn() if connection is None else nullcontext(connection)) as conn:
+            if connection is None:
+                conn.execute("BEGIN IMMEDIATE")
+            removed = []
+            for filename, expected in replacements.items():
+                rows = conn.execute("""
+                    SELECT c.*, u.username AS designer_name
+                    FROM commits c LEFT JOIN users u ON u.id=c.designer
+                    WHERE lower(c.base_file_name)=lower(?) AND c.status='Pending' AND c.project_id=?
+                    ORDER BY c.id
+                """, (filename, int(project_id))).fetchall()
+                previous = [dict(row) for row in rows if int(row["id"]) not in excluded]
+                if {int(row["id"]) for row in previous} != expected:
+                    raise ValueError(f"The pending copy of {filename} changed. Review the check-in again.")
+                removed.extend(previous)
             if removed:
                 placeholders = ",".join("?" for _ in removed)
                 removed_ids = tuple(int(row["id"]) for row in removed)
@@ -614,7 +628,8 @@ class CommitRepository:
                         )
                     except Exception:
                         pass
-                conn.commit()
+                if connection is None:
+                    conn.commit()
             return removed
 
     def hard_delete_rows(self, row_ids) -> int:
@@ -998,7 +1013,8 @@ class CommitRepository:
             if from_status == "Pending" and snapshot_sha256 is not None:
                 if expected_row_ids != {int(row["id"]) for row in rows}:
                     raise ValueError("The submission files changed during review. Reopen the review.")
-                if any(row["designer"] == int(checker) and not row["nexus_branch_id"] for row in rows):
+                if (any(row["designer"] == int(checker) and not row["nexus_branch_id"] for row in rows)
+                        and not PermissionRepository(self.db_name).user_has_permission(checker, "merge", project_id)):
                     raise PermissionError("A different reviewer must validate a Master submission.")
                 latest = conn.execute("""
                     SELECT manifest_sha256 FROM cad_commit_snapshots
@@ -1185,6 +1201,15 @@ class CommitRepository:
 
     def withdraw_cad_submission(self, commit_id, project_id, actor_user_id, reason=""):
         """Withdraw a submitter-owned Pending/Validated group without deleting its files."""
+        return self._close_cad_submission(commit_id, project_id, actor_user_id, reason, "Withdrawn")
+
+    def revert_cad_submission(self, commit_id, project_id, actor_user_id, reason=""):
+        """End review of an unpublished submission as Master or Admin."""
+        if not PermissionRepository(self.db_name).user_has_permission(actor_user_id, "merge", project_id):
+            raise PermissionError("Only Master or Admin can revert a project submission.")
+        return self._close_cad_submission(commit_id, project_id, actor_user_id, reason, "Reverted")
+
+    def _close_cad_submission(self, commit_id, project_id, actor_user_id, reason, status):
         logical_id = str(commit_id or "").strip()
         project_id = int(project_id)
         actor_user_id = int(actor_user_id)
@@ -1199,11 +1224,11 @@ class CommitRepository:
             """, (logical_id, project_id)).fetchall()
             if not rows:
                 raise ValueError("The CAD submission was not found in this project.")
-            if any(int(row["designer"] or 0) != actor_user_id for row in rows):
+            if status == "Withdrawn" and any(int(row["designer"] or 0) != actor_user_id for row in rows):
                 raise PermissionError("Only the original submitter can withdraw this CAD submission.")
             statuses = {str(row["status"] or "").strip() for row in rows}
             if len(statuses) != 1 or next(iter(statuses)).casefold() not in {"pending", "validated"}:
-                raise ValueError("Only a Pending or Validated submission can be withdrawn before approval.")
+                raise ValueError("Only a Pending or Validated submission can be closed before approval.")
             from_status = next(iter(statuses))
 
             journal = conn.execute("""
@@ -1211,20 +1236,20 @@ class CommitRepository:
                 WHERE project_id=? AND commit_id=? ORDER BY rowid DESC LIMIT 1
             """, (project_id, logical_id)).fetchone()
             if journal and str(journal["status"] or "").upper() not in {"REJECTED", "WITHDRAWN"}:
-                raise ValueError("Master approval has already started. The submission cannot be withdrawn.")
+                raise ValueError("Master approval has already started. Resume the push before closing this submission.")
 
             cur = conn.execute("""
-                UPDATE commits SET status='Withdrawn'
+                UPDATE commits SET status=?
                 WHERE commit_id=? AND project_id=? AND status=?
-            """, (logical_id, project_id, from_status))
+            """, (status, logical_id, project_id, from_status))
             if cur.rowcount != len(rows):
                 raise ValueError("The submission changed while withdrawal was being processed; refresh and retry.")
 
             conn.execute("""
                 INSERT INTO cad_submission_lifecycle_events(
                     project_id,commit_id,actor_user_id,from_status,to_status,reason
-                ) VALUES(?,?,?,?,'Withdrawn',?)
-            """, (project_id, logical_id, actor_user_id, from_status, str(reason or "")[:2000]))
+                ) VALUES(?,?,?,?,?,?)
+            """, (project_id, logical_id, actor_user_id, from_status, status, str(reason or "")[:2000]))
 
             if journal:
                 conn.execute("""
@@ -1241,8 +1266,35 @@ class CommitRepository:
                       actor_user_id, str(journal["status"] or "PREPARING")))
 
         return {"commit_id": logical_id, "project_id": project_id,
-                "from_status": from_status, "status": "Withdrawn",
+                "from_status": from_status, "status": status,
                 "row_count": len(rows)}
+
+    def dismiss_approved_queue_entry(self, commit_id, project_id, actor_user_id):
+        if not PermissionRepository(self.db_name).user_has_permission(actor_user_id, "merge", project_id):
+            raise PermissionError("Only Master or Admin can remove an approved entry from the Routing Queue.")
+        with self.get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            identity = (int(project_id), str(commit_id))
+            statuses = {row[0] for row in conn.execute(
+                "SELECT DISTINCT status FROM commits WHERE project_id=? AND commit_id=?", identity,
+            )}
+            approval = conn.execute("""
+                SELECT status FROM cad_submission_approvals
+                WHERE project_id=? AND commit_id=? ORDER BY rowid DESC LIMIT 1
+            """, identity).fetchone()
+            if statuses != {"Approved"} or approval is None or approval[0] in {"COMPLETED", "REJECTED", "WITHDRAWN"}:
+                raise ValueError("There is no interrupted approved entry to remove from the queue.")
+            conn.execute("""
+                INSERT INTO cad_submission_lifecycle_events(
+                    project_id,commit_id,actor_user_id,from_status,to_status,reason
+                )
+                SELECT ?,?,?,'Approved','Queue Dismissed','Removed from the Routing Queue by a project approver.'
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM cad_submission_lifecycle_events
+                    WHERE project_id=? AND commit_id=? AND to_status='Queue Dismissed'
+                )
+            """, (*identity, int(actor_user_id), *identity))
+        return {"commit_id": identity[1], "project_id": identity[0], "status": "Approved"}
 
     def reject_cad_submission(self, commit_id, project_id, actor_user_id, reason):
         """Reject a validated submission as a different reviewer, preserving submitted files."""

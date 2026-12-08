@@ -6,7 +6,7 @@ import os
 import shutil
 import sqlite3
 from contextlib import contextmanager
-from utils import long_path, shared_temp_file
+from utils import long_path, safe_isfile, shared_temp_file
 
 
 def _canonical(value):
@@ -32,14 +32,14 @@ def _files_fingerprint(files):
 
 def _engineering_outputs_fingerprint(commit_dir):
     manifest_path = os.path.join(commit_dir, "_engineering_attachments", "manifest.json")
-    if not os.path.isfile(manifest_path):
+    if not safe_isfile(manifest_path):
         return ""
     with open(long_path(manifest_path), "rb") as handle:
         raw = handle.read()
     for item in json.loads(raw).get("attachments") or []:
         path = os.path.realpath(os.path.join(commit_dir, item["stored_rel_path"]))
         if (os.path.commonpath((commit_dir, path)) != commit_dir
-                or not os.path.isfile(path) or _digest(path) != item.get("sha256")):
+                or not safe_isfile(path) or _digest(path) != item.get("sha256")):
             raise ValueError("A submitted engineering output is missing or has changed: " + item["filename"])
     return hashlib.sha256(raw).hexdigest()
 
@@ -94,7 +94,7 @@ class CommitSnapshotService:
         return actual
 
     def seal_pending_commit(self, commits_root, project_id, commit_id, created_by,
-                            baseline_by_cad_id=None):
+                            baseline_by_cad_id=None, *, replaced_row_ids=(), replace_rows=None):
         """Copy every currently pending file into content-addressed immutable storage."""
         root = os.path.realpath(long_path(str(commits_root)))
         with self._connection() as conn:
@@ -103,6 +103,8 @@ class CommitSnapshotService:
                 FROM commits c LEFT JOIN users u ON u.id=c.designer
                 WHERE c.project_id=? AND c.commit_id=? ORDER BY c.id
             """, (int(project_id), str(commit_id))).fetchall()
+            replaced_ids = set(replaced_row_ids)
+            rows = [row for row in rows if row["id"] not in replaced_ids]
             if not rows:
                 raise ValueError("Cannot seal a submission with no commit rows.")
             if any(str(row["status"] or "").casefold() != "pending" for row in rows):
@@ -205,6 +207,8 @@ class CommitSnapshotService:
             manifest["engineering_outputs_sha256"] = _engineering_outputs_fingerprint(staged_dir)
             manifest["staged_dir"] = os.path.relpath(staged_dir, root)
             conn.execute("BEGIN IMMEDIATE")
+            if replace_rows is not None:
+                replace_rows(conn)
             current_rows = conn.execute("""
                 SELECT id,status FROM commits WHERE project_id=? AND commit_id=? ORDER BY id
             """, (int(project_id), str(commit_id))).fetchall()

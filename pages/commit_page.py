@@ -2776,22 +2776,27 @@ class CommitPage(QWidget):
                 diff_b.clicked.connect(lambda _c=False, d=data: self._show_step_diff_for_commit_history(d))
                 btn_row.addWidget(diff_b)
 
-        if str(group_details.get("status") or "").casefold() == "integrated":
-            review_btn = QPushButton("Review for Validation")
-            review_btn.setEnabled(self.perm.can("validate"))
-            review_btn.setToolTip("Review this integrated, unvalidated commit")
+        workflow_status = str(group_details.get("status") or "").casefold()
+        retry_approval = bool(group_details.get("approval_needs_retry"))
+        if workflow_status in {"pending", "validated", "integrated"} or retry_approval:
+            review_btn = QPushButton("Review Master Push" if retry_approval else "Workflow Review")
+            review_btn.setEnabled(
+                group_details.get("project_id") == self.session.project_id
+                and (self.perm.can("merge") if retry_approval else self.perm.can("commit"))
+            )
 
-            def review_integrated():
+            def review_workflow():
                 dlg.accept()
                 self.show_commit_details({
                     **group_details,
+                    "designer": (files[0].get("designer") if files else None),
                     "parts": [row.get("filename") or "" for row in files],
                     "username": group_details.get("designer") or group_details.get("author") or "",
                     "date": group_details.get("committed_at") or "",
                     "related_issues": group_details.get("issues") or [],
                 })
 
-            review_btn.clicked.connect(review_integrated)
+            review_btn.clicked.connect(review_workflow)
             btn_row.addWidget(review_btn)
 
         copy_btn = QPushButton("Copy Details")
@@ -3230,7 +3235,7 @@ class CommitPage(QWidget):
                     f"Commit '{group.get('title')}' validated.")
 
         def handle_push():
-            actions = [withdraw_btn, return_btn, validate_btn, push_btn, push_branch_btn]
+            actions = [withdraw_btn, revert_btn, dismiss_btn, return_btn, validate_btn, push_btn, push_branch_btn]
             enabled = [button.isEnabled() for button in actions]
             def restore_actions():
                 for button, was_enabled in zip(actions, enabled):
@@ -3300,6 +3305,35 @@ class CommitPage(QWidget):
             except Exception as exc:
                 QMessageBox.critical(dialog, "Withdrawal Failed", str(exc))
 
+        def close_review_entry(*, dismiss=False):
+            title = "Remove from Routing Queue" if dismiss else "Revert Commit"
+            if dismiss:
+                message = (
+                    "Remove this approved entry from the Routing Queue? "
+                    "The published files and any pending approval retry remain available in Commit History."
+                )
+            else:
+                message = (
+                    "Revert this submission and end its review? "
+                    "The submitted files and current checkouts will be retained."
+                )
+            if QMessageBox.question(dialog, title, message, QMessageBox.Yes | QMessageBox.Cancel,
+                                    QMessageBox.Cancel) != QMessageBox.Yes:
+                return
+            try:
+                commit_id = str(group.get("commit_id") or "")
+                if dismiss:
+                    self.commit_service.dismiss_approved_queue_entry(commit_id)
+                else:
+                    self.commit_service.revert_cad_submission(commit_id)
+                self.load_pending_commits()
+                self.load_commit_history()
+                self.selected_group = None
+                self.selected_card = None
+                dialog.accept()
+            except Exception as exc:
+                QMessageBox.warning(dialog, title, str(exc))
+
         def handle_return():
             reason, accepted = QInputDialog.getMultiLineText(
                 dialog,
@@ -3340,7 +3374,22 @@ class CommitPage(QWidget):
             )
         except Exception:
             can_withdraw = False
-        withdraw_btn.setVisible(can_withdraw)
+        can_manage_review = active_project and self.perm.can("merge")
+        withdraw_btn.setVisible(active_project and can_withdraw and not can_manage_review)
+
+        revert_btn = QPushButton("Revert Commit")
+        revert_btn.setObjectName("danger")
+        revert_btn.setCursor(Qt.PointingHandCursor)
+        revert_btn.clicked.connect(lambda _checked=False: close_review_entry())
+        revert_btn.setVisible(can_manage_review and status_key in {"pending", "validated"})
+
+        dismiss_btn = QPushButton("Remove from Routing Queue")
+        dismiss_btn.setObjectName("neutral")
+        dismiss_btn.setCursor(Qt.PointingHandCursor)
+        dismiss_btn.clicked.connect(lambda _checked=False: close_review_entry(dismiss=True))
+        already_dismissed = any(event.get("to_status") == "Queue Dismissed" for event in lifecycle_events)
+        dismiss_btn.setVisible(can_manage_review and status_key == "approved"
+                               and group["approval_needs_retry"] and not already_dismissed)
 
         return_btn = QPushButton("Return to Development")
         return_btn.setObjectName("danger")
@@ -3363,7 +3412,7 @@ class CommitPage(QWidget):
             self.perm.can("validate")
             and active_project and status_key in {"pending", "integrated"}
             and not missing_review_files
-            and (not is_submitter or is_branch or status_key == "integrated")
+            and (not is_submitter or can_manage_review or is_branch or status_key == "integrated")
         )
 
         push_btn = QPushButton("Retry Master Push" if group["approval_needs_retry"] else "Push to Master")
@@ -3416,7 +3465,7 @@ class CommitPage(QWidget):
         close_btn.clicked.connect(dialog.reject)
         open_review_btn = QPushButton("Open Review Folder")
         open_review_btn.clicked.connect(lambda _checked=False: open_review_copy())
-        for action_button in (withdraw_btn, return_btn, validate_btn, push_btn, push_branch_btn, open_review_btn):
+        for action_button in (withdraw_btn, revert_btn, dismiss_btn, return_btn, validate_btn, push_btn, push_branch_btn, open_review_btn):
             action_button.setAutoDefault(False)
         close_btn.setDefault(True)
 
@@ -3424,6 +3473,8 @@ class CommitPage(QWidget):
         btn_layout.addWidget(close_btn)
         btn_layout.addWidget(open_review_btn)
         btn_layout.addWidget(withdraw_btn)
+        btn_layout.addWidget(revert_btn)
+        btn_layout.addWidget(dismiss_btn)
         btn_layout.addWidget(return_btn)
         btn_layout.addWidget(validate_btn)
         btn_layout.addWidget(branch_target_combo)

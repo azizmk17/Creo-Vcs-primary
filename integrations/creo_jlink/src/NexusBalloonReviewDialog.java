@@ -2,6 +2,7 @@ import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Component;
 import java.awt.Dimension;
+import java.awt.Font;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -35,6 +36,16 @@ public final class NexusBalloonReviewDialog {
             private static final long serialVersionUID = 1L;
             public Component prepareRenderer(TableCellRenderer renderer, int row, int column) {
                 Component cell = super.prepareRenderer(renderer, row, column);
+                if (convertColumnIndexToModel(column) == 1 && cell instanceof JLabel) {
+                    JLabel label = (JLabel) cell;
+                    Font font = getFont();
+                    if (label.getText().indexOf('\u2300') >= 0 && !font.canDisplay('\u2300')) {
+                        Font symbols = new Font("Segoe UI Symbol", font.getStyle(), font.getSize());
+                        if (symbols.canDisplay('\u2300')) font = symbols;
+                        else label.setText(label.getText().replace('\u2300', '\u00d8'));
+                    }
+                    label.setFont(font);
+                }
                 if (!isCellSelected(row, column)) {
                     boolean warning = dimensionsRead.get(convertRowIndexToModel(row)).balloonWarning;
                     cell.setBackground(warning ? new Color(255, 240, 214) : getBackground());
