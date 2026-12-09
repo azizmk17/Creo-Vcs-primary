@@ -1,0 +1,12 @@
+BalloonRenumberMenu
+&Balloon Renumber
+#
+#
+BalloonRenumberCommand
+Renumber Balloons
+#
+#
+BalloonRenumberHelp
+Renumber existing balloon symbols across all sheets of the current drawing
+#
+#

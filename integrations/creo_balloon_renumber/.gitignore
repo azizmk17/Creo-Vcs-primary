@@ -1,0 +1,7 @@
+/classes/
+/dist/
+/creotk.dat
+std.out
+traceback.log
+trail.txt.*
+*.log
