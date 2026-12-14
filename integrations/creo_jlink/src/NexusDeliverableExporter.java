@@ -20,6 +20,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.nio.file.Files;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
@@ -314,7 +315,7 @@ public final class NexusDeliverableExporter {
         exporter.loadPreferences();
         exporter.uppercaseCheck.setSelected(Boolean.parseBoolean(exporter.preferences.getProperty("uppercaseNames", "false")));
         File folder = new File(System.getProperty("java.io.tmpdir"), "nexus-checkin-" + java.util.UUID.randomUUID());
-        if (!folder.mkdirs()) throw new IllegalStateException("Cannot create the check-in export folder.");
+        Files.createDirectories(folder.toPath());
         List<Map<String, Object>> outputs = new ArrayList<Map<String, Object>>();
         Map<String, ExportTask> generated = new LinkedHashMap<String, ExportTask>();
         Set<String> selectedNames = new LinkedHashSet<String>();
@@ -339,7 +340,7 @@ public final class NexusDeliverableExporter {
             if (!exporter.isSolidModel(model) || coveredModels.contains(name.toLowerCase(Locale.ROOT))) continue;
             try {
                 File destination = new File(folder, "cad-" + entry.getKey());
-                if (!destination.isDirectory() && !destination.mkdirs()) throw new IllegalStateException("Cannot create a model export folder.");
+                Files.createDirectories(destination.toPath());
                 ModelInfo info = exporter.chooseStepVariant(exporter.readModelInfo(model));
                 if (info == null) continue;
                 ExportTask step = exporter.createTask("STEP", info.model, info.fileName,
@@ -366,7 +367,7 @@ public final class NexusDeliverableExporter {
         if (drawing.references.isEmpty()) throw new IllegalStateException("Creo did not expose a PRT/ASM reference for the drawing.");
         drawing.namingModel = drawing.references.get(0);
         File destination = new File(folder, "cad-" + cadId);
-        if (!destination.mkdirs()) throw new IllegalStateException("Cannot create a drawing export folder.");
+        Files.createDirectories(destination.toPath());
         try {
             ExportTask pdf = createTask("PDF", model, drawing.fileName,
                 preferences.getProperty("pdfTemplate", DEFAULT_PDF_TEMPLATE), ".pdf", destination, drawing.namingModel, drawing);
@@ -405,13 +406,15 @@ public final class NexusDeliverableExporter {
         if (existing == null) {
             if (task.file.exists()) throw new IllegalStateException("Duplicate generated output filename: " + task.file.getName());
             export(task);
-            if (!task.file.isFile() || task.file.length() == 0) throw new IllegalStateException("Creo did not generate " + task.file.getName());
+            if (!Files.isRegularFile(task.file.toPath()) || Files.size(task.file.toPath()) == 0) {
+                throw new IllegalStateException("Creo did not generate " + task.file.getName());
+            }
             generated.put(key, task);
         } else task = existing;
         Map<String, Object> output = new LinkedHashMap<String, Object>();
         output.put("cad_document_id", Integer.valueOf(cadId));
         output.put("file_type", task.kind);
-        output.put("path", task.file.getCanonicalPath());
+        output.put("path", task.file.toPath().toRealPath().toString());
         output.put("revision", task.revision);
         outputs.add(output);
     }
@@ -1052,11 +1055,12 @@ public final class NexusDeliverableExporter {
         String previousDirectory = session.GetCurrentDirectory();
         Window originalWindow = session.GetCurrentWindow();
         Window temporaryWindow = null;
-        Path scratch = Files.createTempDirectory("nexus-export-");
+        Path scratch = Files.createTempDirectory("nx-");
         Path nativeOutput = scratch.resolve("deliverable" + task.extension);
         Path staged = null;
         try {
-            session.ChangeDirectory(scratch.toString());
+            Path nativeScratch = NexusCreoPaths.nativeDirectory(scratch.getParent()).resolve(scratch.getFileName());
+            session.ChangeDirectory(nativeScratch.toString());
             if ("PDF".equals(task.kind)) {
                 Window existing = null;
                 try { existing = session.GetModelWindow(task.source); } catch (Throwable ignored) { }
@@ -1065,7 +1069,7 @@ public final class NexusDeliverableExporter {
                     task.source.Display();
                 }
                 PDFExportInstructions instructions = pfcExport.PDFExportInstructions_Create();
-                instructions.SetFilePath(nativeOutput.toString());
+                instructions.SetFilePath(nativeScratch.resolve(nativeOutput.getFileName()).toString());
                 PDFOptions options = PDFOptions.create();
                 options.append(pdfOption(PDFOptionType.PDFOPT_SHEETS,
                     pfcArgument.CreateIntArgValue(PrintSheets.getValue(PrintSheets.PRINT_ALL_SHEETS))));
@@ -1098,13 +1102,12 @@ public final class NexusDeliverableExporter {
                 try { session.SetCurrentWindow(originalWindow); } catch (Throwable ignored) { }
             }
             if (previousDirectory != null && previousDirectory.length() > 0) {
-                try { session.ChangeDirectory(previousDirectory); } catch (Throwable ignored) { }
+                try { NexusCreoPaths.changeDirectory(session, previousDirectory); } catch (Throwable ignored) { }
             }
             if (staged != null) try { Files.deleteIfExists(staged); } catch (Exception ignored) { }
-            File[] scratchFiles = scratch.toFile().listFiles();
-            for (int index = 0; scratchFiles != null && index < scratchFiles.length; index++) {
-                try { Files.deleteIfExists(scratchFiles[index].toPath()); } catch (Exception ignored) { }
-            }
+            try (DirectoryStream<Path> scratchFiles = Files.newDirectoryStream(scratch)) {
+                for (Path file : scratchFiles) Files.deleteIfExists(file);
+            } catch (Exception ignored) { }
             try { Files.deleteIfExists(scratch); } catch (Exception ignored) { }
         }
     }

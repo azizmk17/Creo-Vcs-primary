@@ -7,6 +7,7 @@ from contextlib import contextmanager
 
 from core.services.commit_snapshot_service import CommitSnapshotService
 from setup.migrations import _migration_45, _repair_snapshot_schema
+from utils import safe_copy2, safe_open
 
 
 class CommitSnapshotServiceTests(unittest.TestCase):
@@ -80,6 +81,19 @@ class CommitSnapshotServiceTests(unittest.TestCase):
             conn.execute("UPDATE cad_documents SET iteration=5 WHERE id=9")
         with self.assertRaisesRegex(ValueError, "changed after the submission snapshot"):
             self.service.verify_pending_snapshot(self.commit_dir, 7, "commit-1", self.rows())
+
+    def test_snapshot_seals_cad_in_a_long_commit_directory(self):
+        deep = os.path.join(self.root, *(["project-hierarchy-" + "x" * 52] * 4), "commits")
+        staged = os.path.join(deep, "mkazi", "Release_commit-1", "gear.prt")
+        safe_copy2(self.source, staged)
+
+        self.service.seal_pending_commit(deep, 7, "commit-1", 1)
+        files = self.service.verify_pending_snapshot(deep, 7, "commit-1", self.rows())
+
+        stored = os.path.join(deep, files["gear.prt"]["path"])
+        self.assertGreater(len(stored), 260)
+        with safe_open(stored, "rb") as stream:
+            self.assertEqual(b"first submitted bytes", stream.read())
 
     def test_structure_payload_is_bound_to_a_new_snapshot_generation(self):
         self.service.seal_pending_commit(self.commit_dir, 7, "commit-1", 1)

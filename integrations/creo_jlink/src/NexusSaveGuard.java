@@ -1,6 +1,6 @@
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.InputStream;
+import java.nio.file.Files;
 import java.util.Map;
 
 import com.ptc.cipjava.jxthrowable;
@@ -130,8 +130,8 @@ public class NexusSaveGuard extends DefaultUICommandBracketListener {
             return false;
         }
         try {
-            String root = new File(workspacePath).getCanonicalPath();
-            String candidate = origin.getCanonicalPath();
+            String root = NexusCreoPaths.canonicalFile(workspacePath).getPath();
+            String candidate = origin.getPath();
             return candidate.equalsIgnoreCase(root)
                 || candidate.toLowerCase().startsWith((root + File.separator).toLowerCase());
         } catch (Exception ignored) {
@@ -149,7 +149,7 @@ public class NexusSaveGuard extends DefaultUICommandBracketListener {
             if (!origin.isAbsolute()) {
                 return null;
             }
-            return origin;
+            return NexusCreoPaths.canonicalFile(origin.getPath());
         } catch (Throwable ignored) {
             return null;
         }
@@ -161,20 +161,20 @@ public class NexusSaveGuard extends DefaultUICommandBracketListener {
         if (directory == null) {
             return false;
         }
-        if (!new File(directory, ".creovcs-workspace.json").isFile()) {
+        if (!Files.isRegularFile(new File(directory, ".creovcs-workspace.json").toPath())) {
             directory = directory.getParentFile();
         }
         if (directory == null) {
             return false;
         }
         File manifest = new File(directory, ".creovcs-workspace.json");
-        if (!manifest.isFile()) {
+        if (!Files.isRegularFile(manifest.toPath())) {
             return false;
         }
         InputStream input = null;
         try {
-            input = new FileInputStream(manifest);
-            byte[] buffer = new byte[(int) Math.min(manifest.length(), 1024L * 1024L)];
+            input = Files.newInputStream(manifest.toPath());
+            byte[] buffer = new byte[(int) Math.min(Files.size(manifest.toPath()), 1024L * 1024L)];
             int offset = 0;
             while (offset < buffer.length) {
                 int count = input.read(buffer, offset, buffer.length - offset);

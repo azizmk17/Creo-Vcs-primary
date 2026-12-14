@@ -1,5 +1,8 @@
 import java.io.File;
 import java.math.BigInteger;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.regex.Matcher;
@@ -113,6 +116,7 @@ public class NexusJLink {
         connected = false;
         clearMasterMode();
         localExportActive = false;
+        NexusCreoPaths.releaseAliases();
         api = null;
         session = null;
     }
@@ -534,10 +538,10 @@ public class NexusJLink {
             if (!activeMasterMode(context)) return false;
             String originText = model.GetOrigin();
             if (originText == null || !new File(originText).isAbsolute()) return false;
-            File origin = new File(originText).getCanonicalFile();
+            File origin = NexusCreoPaths.canonicalFile(originText);
             String workspacePath = MiniJson.text(selectedWorkspace, "path");
             if (workspacePath.length() > 0) {
-                String root = new File(workspacePath).getCanonicalPath().toLowerCase(java.util.Locale.ROOT);
+                String root = NexusCreoPaths.canonicalFile(workspacePath).getPath().toLowerCase(java.util.Locale.ROOT);
                 String path = origin.getPath().toLowerCase(java.util.Locale.ROOT);
                 if (path.equals(root) || path.startsWith(root + File.separator)) return false;
             }
@@ -756,7 +760,7 @@ public class NexusJLink {
         if (!previousWorkspaceId.equalsIgnoreCase(MiniJson.text(selectedWorkspace, "id"))) {
             localDraftModels.clear();
         }
-        session.ChangeDirectory(MiniJson.text(selectedWorkspace, "path"));
+        NexusCreoPaths.changeDirectory(session, MiniJson.text(selectedWorkspace, "path"));
         NexusDialogs.info(
             "Creo working directory:\n" + MiniJson.text(selectedWorkspace, "path"),
             "Nexus CAD Workspace"
@@ -913,7 +917,7 @@ public class NexusJLink {
         String previousDirectory = session.GetCurrentDirectory();
         List<Model> opened = new ArrayList<Model>();
         try {
-            session.ChangeDirectory(directory);
+            NexusCreoPaths.changeDirectory(session, directory);
             for (String filename : roots) {
                 ModelDescriptor descriptor = pfcModel.ModelDescriptor_CreateFromFileName(
                     logicalCreoFileName(filename)
@@ -939,7 +943,7 @@ public class NexusJLink {
             }
             NexusDrawingFormats.complete(session, api, workspace, result, formatWarnings);
         } finally {
-            session.ChangeDirectory(previousDirectory);
+            NexusCreoPaths.changeDirectory(session, previousDirectory);
         }
         installCommandGuards();
         for (Model model : opened) activateModel(model);
@@ -949,9 +953,10 @@ public class NexusJLink {
         if (model == null) return false;
         try {
             String origin = model.GetOrigin();
-            if (origin == null || !origin.toLowerCase(java.util.Locale.ROOT)
+            if (origin == null || !new File(origin).isAbsolute()) return false;
+            if (!NexusCreoPaths.originalPath(origin).toString().toLowerCase(java.util.Locale.ROOT)
                 .contains("nexus-creo-pending-reviews")) return false;
-            File path = new File(origin).getCanonicalFile();
+            File path = NexusCreoPaths.canonicalFile(origin);
             for (; path != null; path = path.getParentFile()) {
                 File parent = path.getParentFile();
                 if (parent != null && path.getName().toLowerCase(java.util.Locale.ROOT).startsWith("review-")
@@ -1280,7 +1285,8 @@ public class NexusJLink {
         try {
             String fileName = logicalCreoFileName(model.GetFileName()).toLowerCase();
             String origin = model.GetOrigin();
-            String path = origin == null ? "" : origin.replace('/', '\\').toLowerCase();
+            String path = origin == null || !new File(origin).isAbsolute() ? ""
+                : NexusCreoPaths.originalPath(origin).toString().toLowerCase(java.util.Locale.ROOT);
             return path + "|" + fileName;
         } catch (Throwable ignored) {
             return "";
@@ -1992,7 +1998,7 @@ public class NexusJLink {
             if (!activeMasterMode(api.getContext())) return;
         }
         for (Model model : outputModels.values()) {
-            if (model.GetIsModified()) model.Save();
+            if (model.GetIsModified()) saveCheckinModel(model, new File(MiniJson.text(workspace, "path")), false);
         }
         List<Map<String, Object>> generatedOutputs = confirmCheckinOutputs(outputModels, masterMode);
         if (generatedOutputs == null) return;
@@ -2157,9 +2163,9 @@ public class NexusJLink {
             labels.add(new NexusDialogs.ChecklistItem(name + "    Rev " + revision + "." + MiniJson.integer(status, "iteration"),
                 description, !eligible ? NexusDialogs.ChecklistItem.BLOCKED
                     : info.modified() ? NexusDialogs.ChecklistItem.MODIFIED : NexusDialogs.ChecklistItem.READY,
-                eligible, description, info.source + " | " + (source == null ? "No saved file" : source.getCanonicalPath())));
+                eligible, description, info.source + " | " + (source == null ? "No saved file" : source.getPath())));
             rows.add(info);
-            if (source != null) availablePaths.add(source.getCanonicalPath());
+            if (source != null) availablePaths.add(source.getPath());
             dependencies.put(name, delegatedModelDependencies(info.model));
         }
         if (rows.isEmpty()) {
@@ -2176,7 +2182,7 @@ public class NexusJLink {
         Set<Integer> selectedRows = new LinkedHashSet<Integer>();
         for (int index : selection.selectedIndexes) {
             selectedRows.add(Integer.valueOf(index));
-            paths.add(delegatedModelSource(rows.get(index).model).getCanonicalPath());
+            paths.add(delegatedModelSource(rows.get(index).model).getPath());
         }
         Set<String> skippedNames = new LinkedHashSet<String>();
         for (int index = 0; index < rows.size(); index++) {
@@ -2273,23 +2279,20 @@ public class NexusJLink {
             if (logicalCreoFileName(new File(String.valueOf(raw)).getName()).toLowerCase(java.util.Locale.ROOT).endsWith(".drw")) savingOrder.add(raw);
         }
         for (Object raw : savingOrder) {
-            File file = new File(String.valueOf(raw));
+            File file = NexusCreoPaths.canonicalFile(String.valueOf(raw));
             String name = logicalCreoFileName(file.getName()).toLowerCase(java.util.Locale.ROOT);
             LoadedModelInfo info = loaded.get(name);
             if (info != null && info.modified()) {
-                String previousDirectory = session.GetCurrentDirectory();
                 delegatedSavingModel.set(info.model);
                 try {
-                    session.ChangeDirectory(file.getParent());
-                    info.model.Save();
+                    saveCheckinModel(info.model, file.getParentFile(), true);
                 } finally {
                     delegatedSavingModel.remove();
-                    session.ChangeDirectory(previousDirectory);
                 }
-                file = delegatedModelSource(info.model, true);
+                file = latestCheckinSource(file.getParentFile(), name);
                 if (file == null) throw new IllegalStateException("Creo did not save " + name);
             }
-            finalPaths.add(file.getCanonicalPath());
+            finalPaths.add(file.getPath());
             if (info != null) dependencies.put(name, delegatedModelDependencies(info.model));
         }
         // Saved Creo models may have advanced their numeric file suffix.
@@ -2428,21 +2431,17 @@ public class NexusJLink {
         return message.toString();
     }
 
-    private static File delegatedModelSource(Model model) throws Exception {
-        return delegatedModelSource(model, false);
-    }
-
     private static Model loadCheckinOutputModel(String sourcePath) throws Exception {
         if (sourcePath == null || sourcePath.length() == 0) throw new IllegalStateException("No saved CAD source is available for output export.");
-        File source = new File(sourcePath).getCanonicalFile();
+        File source = NexusCreoPaths.canonicalFile(sourcePath);
         ModelDescriptor descriptor = pfcModel.ModelDescriptor_CreateFromFileName(logicalCreoFileName(source.getName()));
         Model model = session.GetModelFromDescr(descriptor);
         if (model == null) {
             String previous = session.GetCurrentDirectory();
             try {
-                session.ChangeDirectory(source.getParent());
+                NexusCreoPaths.changeDirectory(session, source.getParent());
                 model = session.RetrieveModel(descriptor);
-            } finally { session.ChangeDirectory(previous); }
+            } finally { NexusCreoPaths.changeDirectory(session, previous); }
         }
         if (model == null || !modelIsInsideWorkspace(model, source.getParent())) {
             throw new IllegalStateException("Open the selected CAD source before exporting its outputs: " + sourcePath);
@@ -2486,26 +2485,69 @@ public class NexusJLink {
         return delegatedModelFileName(delegatedGenericModel(model));
     }
 
-    private static File delegatedModelSource(Model model, boolean latestSaved) throws Exception {
+    private static File delegatedModelSource(Model model) throws Exception {
         String origin = model.GetOrigin();
         if (origin == null || origin.trim().length() == 0) return null;
         if (!new File(origin).isAbsolute()) return null;
-        File originFile = new File(origin).getCanonicalFile();
+        File originFile = NexusCreoPaths.canonicalFile(origin);
         String name = delegatedModelFileName(model);
-        if (!latestSaved && originFile.isFile() && originFile.getName().matches(".*\\.(prt|asm|drw)\\.[0-9]+$")
+        if (Files.isRegularFile(originFile.toPath()) && originFile.getName().matches("(?i).*\\.(prt|asm|drw)\\.[0-9]+$")
             && name.equalsIgnoreCase(logicalCreoFileName(originFile.getName()))) return originFile;
-        File directory = originFile.isDirectory() ? originFile : originFile.getParentFile();
-        if (directory == null) return null;
+        File directory = Files.isDirectory(originFile.toPath()) ? originFile : originFile.getParentFile();
+        return latestCheckinSource(directory, name);
+    }
+
+    private static File latestCheckinSource(File directory, String name) throws Exception {
+        if (directory == null || !Files.isDirectory(directory.toPath())) return null;
         File best = null;
-        int version = -1;
-        File[] files = directory.listFiles();
-        if (files != null) for (File candidate : files) {
-            if (!candidate.isFile() || !candidate.getName().matches(".*\\.(prt|asm|drw)\\.[0-9]+$")) continue;
-            if (!name.equalsIgnoreCase(logicalCreoFileName(candidate.getName()))) continue;
-            int current = Integer.parseInt(candidate.getName().substring(candidate.getName().lastIndexOf('.') + 1));
-            if (current > version) { version = current; best = candidate.getCanonicalFile(); }
+        BigInteger version = BigInteger.valueOf(-1);
+        try (DirectoryStream<Path> files = Files.newDirectoryStream(directory.toPath())) {
+            for (Path candidate : files) {
+                String fileName = candidate.getFileName().toString();
+                if (!fileName.matches("(?i).*\\.(prt|asm|drw)\\.[0-9]+$")
+                    || !name.equalsIgnoreCase(logicalCreoFileName(fileName)) || !Files.isRegularFile(candidate)) continue;
+                BigInteger current = new BigInteger(fileName.substring(fileName.lastIndexOf('.') + 1));
+                if (current.compareTo(version) > 0) {
+                    version = current;
+                    best = candidate.toRealPath().toFile();
+                }
+            }
         }
         return best;
+    }
+
+    private static void saveCheckinModel(Model model, File directory, boolean saveInSourceDirectory) throws Exception {
+        boolean shortPath = NexusCreoPaths.needsAlias(directory);
+        if (!shortPath && !saveInSourceDirectory) {
+            model.Save();
+            return;
+        }
+        String previousDirectory = session.GetCurrentDirectory();
+        String previousStoreBack = null;
+        Exception failure = null;
+        try {
+            NexusCreoPaths.changeDirectory(session, directory.getPath());
+            if (shortPath && NexusCreoPaths.isLongNativePath(model.GetOrigin())) {
+                // Save through the alias to the same source directory, even if Creo remembers a long origin.
+                try { previousStoreBack = session.GetConfigOption("override_store_back"); }
+                catch (com.ptc.pfc.pfcExceptions.XToolkitNotFound unset) { previousStoreBack = "no"; }
+                if (previousStoreBack == null || previousStoreBack.isEmpty()) previousStoreBack = "no";
+                session.SetConfigOption("override_store_back", "yes");
+            }
+            model.Save();
+        } catch (Exception error) {
+            failure = error;
+            throw new IllegalStateException("Creo could not save " + safeFileName(model) + " in " + directory + ": " + error, error);
+        } finally {
+            try {
+                try {
+                    if (previousStoreBack != null) session.SetConfigOption("override_store_back", previousStoreBack);
+                } finally { NexusCreoPaths.changeDirectory(session, previousDirectory); }
+            } catch (Exception restoreError) {
+                if (failure != null) failure.addSuppressed(restoreError);
+                else throw restoreError;
+            }
+        }
     }
 
     private static List<String> delegatedModelDependencies(Model model) throws Exception {
@@ -3022,8 +3064,8 @@ public class NexusJLink {
             if (originText == null
                     || originText.trim().length() == 0) return false;
 
-            File origin = new File(originText).getCanonicalFile();
-            File expected = new File(path).getCanonicalFile();
+            File origin = NexusCreoPaths.canonicalFile(originText);
+            File expected = NexusCreoPaths.canonicalFile(path);
 
             return origin.equals(expected);
         } catch (Exception error) {
@@ -3043,7 +3085,7 @@ public class NexusJLink {
                     || originText.trim().length() == 0) return false;
 
             File originDirectory =
-                new File(originText).getCanonicalFile().getParentFile();
+                NexusCreoPaths.canonicalFile(originText).getParentFile();
 
             if (originDirectory == null) return false;
 
@@ -3051,7 +3093,7 @@ public class NexusJLink {
                 if (path == null || path.trim().length() == 0) continue;
 
                 File expectedDirectory =
-                    new File(path).getCanonicalFile().getParentFile();
+                    NexusCreoPaths.canonicalFile(path).getParentFile();
 
                 if (originDirectory.equals(expectedDirectory)) return true;
             }
@@ -3299,7 +3341,7 @@ public class NexusJLink {
         if (!previousWorkspaceId.equalsIgnoreCase(MiniJson.text(workspace, "id"))) {
             localDraftModels.clear();
         }
-        session.ChangeDirectory(workspacePath);
+        NexusCreoPaths.changeDirectory(session, workspacePath);
         List<String> formatWarnings = NexusDrawingFormats.prepare(session, result, new File(workspacePath));
         String logicalFileName = logicalCreoFileName(new File(rootPath).getName());
         ModelDescriptor descriptor = pfcModel.ModelDescriptor_CreateFromFileName(
@@ -3314,8 +3356,8 @@ public class NexusJLink {
         installCommandGuards();
         String origin = model.GetOrigin();
         if (origin != null && new File(origin).isAbsolute()) {
-            String expectedRoot = new File(workspacePath).getCanonicalPath();
-            String actualOrigin = new File(origin).getCanonicalPath();
+            String expectedRoot = NexusCreoPaths.canonicalFile(workspacePath).getPath();
+            String actualOrigin = NexusCreoPaths.canonicalFile(origin).getPath();
             if (!(actualOrigin.equalsIgnoreCase(expectedRoot)
                 || actualOrigin.toLowerCase().startsWith(
                     (expectedRoot + File.separator).toLowerCase()
@@ -3357,8 +3399,8 @@ public class NexusJLink {
         try {
             String origin = model.GetOrigin();
             if (origin == null || origin.trim().length() == 0) return false;
-            String root = new File(workspacePath).getCanonicalPath();
-            String candidate = new File(origin).getCanonicalPath();
+            String root = NexusCreoPaths.canonicalFile(workspacePath).getPath();
+            String candidate = NexusCreoPaths.canonicalFile(origin).getPath();
             return candidate.equalsIgnoreCase(root)
                 || candidate.toLowerCase().startsWith((root + File.separator).toLowerCase());
         } catch (Throwable ignored) {
@@ -3559,7 +3601,7 @@ public class NexusJLink {
         try {
             // RetrieveModel() uses Creo's standard directory. Set the selected
             // directory first, and set the exact file iteration on each descriptor.
-            session.ChangeDirectory(directory.getAbsolutePath());
+            NexusCreoPaths.changeDirectory(session, directory.getAbsolutePath());
 
             for (File drawingFile : drawings) {
                 String drawingName = drawingFile.getName();
@@ -3637,7 +3679,7 @@ public class NexusJLink {
         } finally {
             if (workspacePath != null && workspacePath.trim().length() > 0) {
                 try {
-                    session.ChangeDirectory(workspacePath);
+                    NexusCreoPaths.changeDirectory(session, workspacePath);
                 } catch (Throwable restoreError) {
                     System.out.println(
                         "Nexus: Could not restore workspace directory: "

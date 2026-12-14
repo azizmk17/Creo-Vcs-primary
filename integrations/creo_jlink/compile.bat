@@ -46,6 +46,7 @@ if errorlevel 1 (
     "%SOURCE%\NexusDialogs.java" ^
     "%SOURCE%\NexusApiException.java" ^
     "%SOURCE%\NexusApiClient.java" ^
+    "%SOURCE%\NexusCreoPaths.java" ^
     "%SOURCE%\NexusSaveGuard.java" ^
     "%SOURCE%\NexusDeliverableExporter.java" ^
     "%SOURCE%\NexusBalloonCharacteristic.java" ^

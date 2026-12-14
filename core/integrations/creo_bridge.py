@@ -39,7 +39,7 @@ from core.services.commit_service import CommitService
 from core.services.pdm_service import PdmService
 from core.services.project_service import ProjectService
 from core.session_manager import SessionManager
-from utils import is_creo_file
+from utils import is_creo_file, long_path, safe_isdir, safe_isfile, safe_listdir
 
 
 API_VERSION = 1
@@ -223,7 +223,7 @@ class CreoBridgeController:
     @staticmethod
     def _path_signature(path) -> tuple[int, int] | None:
         try:
-            stat = Path(os.fspath(path)).stat()
+            stat = os.stat(long_path(path))
         except (OSError, TypeError, ValueError):
             return None
         modified_ns = getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1_000_000_000))
@@ -1084,7 +1084,7 @@ class CreoBridgeController:
             if not rows or any(row.get("status") != "Pending" for row in rows):
                 raise BridgeApiError(409, "commit_changed", "This submission is no longer Pending. Reopen the list.")
             working = str(project.get("working_directory") or "").strip()
-            if not working or not Path(working).is_dir():
+            if not safe_isdir(working):
                 raise BridgeApiError(409, "project_directory_required", "The active project's Master directory is unavailable.")
             package = materialize_pending_review(
                 working, project_id, commit_id, rows, files,
@@ -1521,8 +1521,8 @@ class CreoBridgeController:
         else:
             logical = workspace_service.logical_name(document.get("file_name") or "").casefold()
             candidates = [
-                path for path in workspace_root.iterdir()
-                if path.is_file()
+                path for path in (workspace_root / name for name in safe_listdir(workspace_root))
+                if safe_isfile(path)
                 and workspace_service.logical_name(path.name).casefold() == logical
                 and (
                     _CAD_VERSION_RE.search(path.name)
@@ -1541,7 +1541,7 @@ class CreoBridgeController:
                 ),
                 reverse=True,
             )
-        if not candidates or not candidates[0].is_file():
+        if not candidates or not safe_isfile(candidates[0]):
             raise BridgeApiError(404, "source_not_found", "No saved Creo file was found for check-in.")
         candidate = candidates[0]
         if is_pending_review_path(candidate):
@@ -1602,7 +1602,7 @@ class CreoBridgeController:
                         400, "invalid_source_path",
                         "New CAD files must be selected directly from this Nexus workspace.",
                     )
-                if not source.is_file():
+                if not safe_isfile(source):
                     raise BridgeApiError(404, "source_not_found", "A selected new CAD file is unavailable.")
                 logical_name = workspace_service.logical_name(source.name)
                 extension = Path(logical_name).suffix.casefold()
@@ -1957,8 +1957,8 @@ class CreoBridgeController:
                 if candidate is None:
                     # A saved drawing/model supplied by an older client may still
                     # have its required model alongside it, outside a workspace.
-                    matches = [entry for entry in source.parent.iterdir()
-                               if entry.is_file() and is_creo_file(entry.name)
+                    matches = [entry for entry in (source.parent / filename for filename in safe_listdir(source.parent))
+                               if safe_isfile(entry) and is_creo_file(entry.name)
                                and CadWorkspaceService.logical_name(entry.name).casefold() == name]
                     if matches:
                         candidate = max(matches, key=lambda entry: int(entry.suffix[1:]))
@@ -2063,7 +2063,7 @@ class CreoBridgeController:
             kind = str(output.get("file_type") or "").upper()
             path = Path(str(output.get("path") or "")).expanduser().resolve()
             extension = path.suffix.casefold()
-            if (kind not in {"PDF", "STEP"} or not path.is_file()
+            if (kind not in {"PDF", "STEP"} or not safe_isfile(path)
                     or (kind == "PDF" and extension != ".pdf")
                     or (kind == "STEP" and extension not in {".step", ".stp"})):
                 raise BridgeApiError(400, "invalid_output_file", "A generated PDF/STEP file is missing or invalid.")
@@ -2131,7 +2131,7 @@ class CreoBridgeController:
                     )
                 logical = CadWorkspaceService.logical_name(source.name)
                 extension = Path(logical).suffix.lstrip(".").casefold()
-                if not source.is_file() or not is_native_creo_file(source, extension):
+                if not safe_isfile(source) or not is_native_creo_file(source, extension):
                     raise BridgeApiError(400, "invalid_cad_file", f"Not a saved native Creo file: {source.name}")
                 document = repo.get_cad_document_by_file(project_id, logical)
                 if not document:

@@ -1,4 +1,8 @@
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -65,7 +69,7 @@ final class NexusDrawingFormats {
             Map<String, Object> reference = new LinkedHashMap<String, Object>();
             reference.put("name", name);
             File source = sourceFor(session, drawing, sheet, descriptor, name);
-            if (source != null) reference.put("source", source.getCanonicalPath());
+            if (source != null) reference.put("source", NexusCreoPaths.canonicalFile(source.getPath()).getPath());
             references.put(key, reference);
         }
         return new ArrayList<Map<String, Object>>(references.values());
@@ -92,37 +96,42 @@ final class NexusDrawingFormats {
             if (location == null || location.trim().length() == 0) continue;
             File path = new File(location);
             if (!path.isAbsolute()) path = new File(session.GetCurrentDirectory(), location);
-            if (path.isFile()) {
+            if (Files.isRegularFile(path.toPath())) {
                 Matcher wanted = FORMAT.matcher(name);
                 Matcher found = FORMAT.matcher(path.getName());
                 if (wanted.matches() && found.matches() && wanted.group(1).equalsIgnoreCase(found.group(1))
                     && (wanted.group(2) == null || name.equalsIgnoreCase(path.getName()))) return path;
             }
-            File found = find(path.isDirectory() ? path : path.getParentFile(), name);
-            if (found != null) return found;
+            try {
+                File found = find(Files.isDirectory(path.toPath()) ? path : path.getParentFile(), name);
+                if (found != null) return found;
+            } catch (IOException unavailable) {
+                // A configured format location can be unavailable while the workspace copy is usable.
+            }
         }
         return null;
     }
 
-    private static File find(File directory, String name) {
-        if (directory == null) return null;
+    private static File find(File directory, String name) throws IOException {
+        if (directory == null || !Files.isDirectory(directory.toPath())) return null;
         Matcher wanted = FORMAT.matcher(name);
         if (!wanted.matches()) return null;
-        File[] files = directory.listFiles();
         File best = null;
         long version = -1;
-        for (int index = 0; files != null && index < files.length; index++) {
-            File candidate = files[index];
-            Matcher found = FORMAT.matcher(candidate.getName());
-            if (!candidate.isFile() || !found.matches() || !wanted.group(1).equalsIgnoreCase(found.group(1))) continue;
-            if (wanted.group(2) != null) {
-                if (name.equalsIgnoreCase(candidate.getName())) return candidate;
-                continue;
-            }
-            long iteration = found.group(2) == null ? 0 : Long.parseLong(found.group(2));
-            if (iteration > version) {
-                version = iteration;
-                best = candidate;
+        try (DirectoryStream<Path> files = Files.newDirectoryStream(directory.toPath())) {
+            for (Path candidate : files) {
+                String filename = candidate.getFileName().toString();
+                Matcher found = FORMAT.matcher(filename);
+                if (!found.matches() || !wanted.group(1).equalsIgnoreCase(found.group(1)) || !Files.isRegularFile(candidate)) continue;
+                if (wanted.group(2) != null) {
+                    if (name.equalsIgnoreCase(filename)) return candidate.toFile();
+                    continue;
+                }
+                long iteration = found.group(2) == null ? 0 : Long.parseLong(found.group(2));
+                if (iteration > version) {
+                    version = iteration;
+                    best = candidate.toFile();
+                }
             }
         }
         return best;
@@ -154,7 +163,8 @@ final class NexusDrawingFormats {
                     throw new IllegalStateException("Creo has another copy of this drawing in session.");
                 }
                 Map<String, Object> synced = api.syncDrawingFormats(
-                    MiniJson.text(workspace, "id"), file.getCanonicalPath(), references(session, (Model2D) model), loaded(session)
+                    MiniJson.text(workspace, "id"), NexusCreoPaths.canonicalFile(file.getPath()).getPath(),
+                    references(session, (Model2D) model), loaded(session)
                 );
                 loadFormats(session, synced, root, warnings);
                 missing = MiniJson.array(synced.get("missing_formats"));
@@ -167,8 +177,8 @@ final class NexusDrawingFormats {
     }
 
     private static boolean matchesDrawingCopy(Model model, File drawing) throws Exception {
-        File origin = new File(model.GetOrigin()).getCanonicalFile();
-        File requested = drawing.getCanonicalFile();
+        File origin = NexusCreoPaths.canonicalFile(model.GetOrigin());
+        File requested = NexusCreoPaths.canonicalFile(drawing.getPath());
         if (origin.equals(requested)) return true;
         if (!origin.equals(requested.getParentFile())) return false;
         Integer iteration = model.GetDescr().GetFileVersion();
@@ -197,8 +207,9 @@ final class NexusDrawingFormats {
     }
 
     private static Model retrieveLocal(Session session, File file, File workspace, Pattern pattern) throws Exception {
-        File source = file.getCanonicalFile();
-        if (!source.toPath().startsWith(workspace.getCanonicalFile().toPath()) || !source.isFile()) {
+        File source = NexusCreoPaths.canonicalFile(file.getPath());
+        if (!source.toPath().startsWith(NexusCreoPaths.canonicalFile(workspace.getPath()).toPath())
+            || !Files.isRegularFile(source.toPath())) {
             throw new IllegalArgumentException("The file is unavailable in the local Nexus workspace.");
         }
         Matcher name = pattern.matcher(source.getName());
@@ -207,10 +218,10 @@ final class NexusDrawingFormats {
         if (name.group(2) != null) descriptor.SetFileVersion(Integer.valueOf(name.group(2)));
         String previous = session.GetCurrentDirectory();
         try {
-            session.ChangeDirectory(source.getParent());
+            NexusCreoPaths.changeDirectory(session, source.getParent());
             return session.RetrieveModel(descriptor);
         } finally {
-            session.ChangeDirectory(previous);
+            NexusCreoPaths.changeDirectory(session, previous);
         }
     }
 

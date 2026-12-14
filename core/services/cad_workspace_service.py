@@ -28,6 +28,7 @@ from core.services.project_service import ProjectService
 from core.session_manager import SessionManager
 from core.integrations.creo_file_validation import is_native_creo_file
 from core.integrations.creo_formats import CreoFormatLibrary
+from utils import ensure_dir_exists, long_path, safe_copy2, safe_exists, safe_isdir, safe_isfile, safe_listdir, safe_open, safe_remove
 
 
 _MANIFEST_NAME = ".creovcs-workspace.json"
@@ -57,7 +58,7 @@ class CadWorkspaceService:
         self.project_service = project_service or ProjectService()
         self.session = SessionManager()
         self.machine_id = socket.gethostname().strip() or "unknown-machine"
-        self.root.mkdir(parents=True, exist_ok=True)
+        ensure_dir_exists(self.root)
 
     @staticmethod
     def default_root() -> Path:
@@ -74,7 +75,7 @@ class CadWorkspaceService:
     @staticmethod
     def _sha256(path: str | os.PathLike) -> str:
         digest = hashlib.sha256()
-        with open(path, "rb") as handle:
+        with safe_open(path, "rb") as handle:
             for block in iter(lambda: handle.read(1024 * 1024), b""):
                 digest.update(block)
         return digest.hexdigest()
@@ -82,7 +83,8 @@ class CadWorkspaceService:
     @staticmethod
     def _set_path_editable(path: Path, editable: bool) -> None:
         """Apply the workspace write policy without changing file contents."""
-        current_mode = path.stat().st_mode
+        path = long_path(path)
+        current_mode = os.stat(path).st_mode
         if editable:
             os.chmod(path, current_mode | stat.S_IWRITE)
         else:
@@ -99,7 +101,7 @@ class CadWorkspaceService:
     @staticmethod
     def _read_json(path: Path, default):
         try:
-            with open(path, "r", encoding="utf-8") as handle:
+            with safe_open(path, "r", encoding="utf-8") as handle:
                 value = json.load(handle)
             return value
         except (OSError, ValueError, TypeError):
@@ -107,19 +109,19 @@ class CadWorkspaceService:
 
     @staticmethod
     def _write_json(path: Path, value) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_dir_exists(path.parent)
         fd, temporary = tempfile.mkstemp(
-            prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+            prefix=f".{path.name}.", suffix=".tmp", dir=long_path(str(path.parent))
         )
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(value, handle, indent=2, sort_keys=True)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temporary, path)
+            os.replace(temporary, long_path(path))
         except Exception:
             try:
-                os.remove(temporary)
+                safe_remove(temporary)
             except OSError:
                 pass
             raise
@@ -167,7 +169,7 @@ class CadWorkspaceService:
             row.update({
                 "id": key,
                 "path": str(path),
-                "available": path.is_dir(),
+                "available": safe_isdir(path),
             })
             return row
         return None
@@ -175,7 +177,7 @@ class CadWorkspaceService:
     @staticmethod
     def _path_signature(path: Path) -> tuple[int, int] | None:
         try:
-            stat = path.stat()
+            stat = os.stat(long_path(path))
         except OSError:
             return None
         modified_ns = getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1_000_000_000))
@@ -207,7 +209,7 @@ class CadWorkspaceService:
             row.update({
                 "id": workspace_id,
                 "path": str(path),
-                "available": path.is_dir(),
+                "available": safe_isdir(path),
             })
             manifest = self.load_manifest(workspace_id, required=False)
             entries = list((manifest or {}).get("entries", {}).values())
@@ -365,12 +367,13 @@ class CadWorkspaceService:
             if normalized not in candidates:
                 candidates.append(normalized)
         logical = self.logical_name(str(document.get("file_name") or "")).casefold()
-        if working_dir.is_dir() and logical:
+        if safe_isdir(working_dir) and logical:
             versioned = []
             try:
-                for path in working_dir.iterdir():
-                    match = _CREO_RE.match(path.name)
-                    if path.is_file() and match and match.group(1).casefold() == logical:
+                for filename in safe_listdir(working_dir):
+                    path = working_dir / filename
+                    match = _CREO_RE.match(filename)
+                    if match and match.group(1).casefold() == logical and safe_isfile(path):
                         versioned.append((int(match.group(2)), path.resolve()))
             except OSError:
                 pass
@@ -381,7 +384,7 @@ class CadWorkspaceService:
 
     def resolve_controlled_source(self, document: dict) -> Path:
         for path in self._candidate_source_paths(document):
-            if path.is_file():
+            if safe_isfile(path):
                 return path
         label = document.get("latest_creo_file_name") or document.get("file_name") or document.get("id")
         raise ValueError(f"The controlled CAD file could not be found for {label}.")
@@ -454,7 +457,7 @@ class CadWorkspaceService:
             source = max(existing, key=_version_key).resolve()
         else:
             source = self.resolve_controlled_source(document)
-        if not source.is_file():
+        if not safe_isfile(source):
             raise ValueError("The controlled CAD source file does not exist.")
         baseline_hash = self._sha256(source)
         reused_existing_file = False
@@ -479,7 +482,7 @@ class CadWorkspaceService:
                 reused_existing_file = True
         if not preserve_local_file and not reused_existing_file:
             destination = path / source.name
-        if destination.exists():
+        if safe_exists(destination):
             if (
                 self._sha256(destination) != baseline_hash
                 and not preserve_existing
@@ -489,7 +492,7 @@ class CadWorkspaceService:
                     f"{destination.name} already exists with different content in the workspace."
                 )
         else:
-            shutil.copy2(source, destination)
+            safe_copy2(source, destination)
         self._set_path_editable(destination, bool(editable))
 
         entry = {
@@ -921,23 +924,22 @@ class CadWorkspaceService:
         manifest = self.load_manifest(workspace_id)
         path = self.workspace_path(workspace_id)
         grouped: dict[str, list[tuple[int, Path]]] = {}
-        for child in path.iterdir():
-            if not child.is_file() or child.is_symlink():
-                continue
-            match = _CREO_RE.match(child.name)
-            if match:
-                grouped.setdefault(match.group(1).casefold(), []).append(
-                    (int(match.group(2)), child)
-                )
-                continue
-            # A user can place an ordinary Creo file in the managed directory
-            # before Nexus has materialized a numbered iteration. Keep it
-            # visible as UNMAPPED so it cannot disappear from the check-in view.
-            unversioned = _CREO_UNVERSIONED_RE.match(child.name)
-            if unversioned:
-                grouped.setdefault(unversioned.group(1).casefold(), []).append(
-                    (0, child)
-                )
+        with os.scandir(long_path(path)) as files:
+            for entry in files:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                match = _CREO_RE.match(entry.name)
+                if match:
+                    grouped.setdefault(match.group(1).casefold(), []).append(
+                        (int(match.group(2)), path / entry.name)
+                    )
+                    continue
+                # Show unversioned workspace files as UNMAPPED during check-in.
+                unversioned = _CREO_UNVERSIONED_RE.match(entry.name)
+                if unversioned:
+                    grouped.setdefault(unversioned.group(1).casefold(), []).append(
+                        (0, path / entry.name)
+                    )
 
         entries_by_logical = {
             str(entry.get("logical_file_name") or "").casefold(): dict(entry)

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from core.integrations.creo_bridge import BridgeApiError, CreoBridgeController
+from utils import ensure_dir_exists, safe_open
 
 
 class DelegatedCheckinTests(unittest.TestCase):
@@ -408,6 +409,22 @@ class DelegatedCheckinTests(unittest.TestCase):
         self.assertTrue(all(row["file_role"] == "exported_step" for row in attachments))
         self.assertTrue(all(row["cad_document_id"] == 1 for row in attachments))
         self.assertTrue(all(row["revision"] == "M2" and row["preserve_filename"] for row in attachments))
+
+    def test_long_saved_cad_and_generated_output_reach_commit_staging(self):
+        deep = Path(*(["engineering-folder-" + "x" * 52] * 4))
+        source = self.root / "workspace" / deep / self.source.name
+        output = self.root / "generated" / deep / "bracket.step"
+        for path, contents in ((source, b"#UGC:2 PART test content"), (output, b"ISO-10303-21;")):
+            ensure_dir_exists(path.parent)
+            with safe_open(path, "wb") as stream:
+                stream.write(contents)
+        self.service._item_ids_for_cad_commit.return_value = [11]
+        self.body["paths"] = [str(source)]
+        self.body["generated_outputs"] = [{"cad_document_id": 1, "file_type": "STEP", "path": str(output)}]
+        self.submit()
+        args, kwargs = self.service.commit_file.call_args
+        self.assertEqual([source.resolve()], [Path(path) for path in args[1]])
+        self.assertEqual(output.resolve(), Path(kwargs["engineering_attachments"][0]["source_path"]))
 
     def test_generated_drawing_pdf_is_attached_using_drawing_item_mapping(self):
         self.add_drawing()

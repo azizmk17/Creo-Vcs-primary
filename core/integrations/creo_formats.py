@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 from core.services.commit_snapshot_service import _digest
-from utils import long_path, safe_copy2, shared_temp_file
+from utils import ensure_dir_exists, long_path, safe_copy2, safe_isdir, safe_isfile, safe_listdir, safe_open, shared_temp_file
 
 
 _FORMAT = re.compile(r'([^<>:"/\\|?*\x00-\x1f]+\.frm)(?:\.(\d+))?', re.IGNORECASE)
@@ -22,13 +22,14 @@ def _format_key(name):
 
 
 def _find_format(directory, name, *, any_version=False):
-    if not directory.is_dir():
+    if not safe_isdir(directory):
         return None
     wanted = _FORMAT.fullmatch(name)
     matches = []
-    for path in directory.iterdir():
-        match = _FORMAT.fullmatch(path.name)
-        if match and match.group(1).casefold() == wanted.group(1).casefold() and path.is_file():
+    for filename in safe_listdir(directory):
+        path = directory / filename
+        match = _FORMAT.fullmatch(filename)
+        if match and match.group(1).casefold() == wanted.group(1).casefold() and safe_isfile(path):
             if path.name.casefold() == name.casefold() and wanted.group(2):
                 return path
             matches.append((int(match.group(2) or 0), path))
@@ -38,11 +39,11 @@ def _find_format(directory, name, *, any_version=False):
 
 
 def _atomic_write(destination, write, *, replace=True):
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    ensure_dir_exists(destination.parent)
     fd, temporary = shared_temp_file(destination.parent)
     os.close(fd)
     try:
-        write(Path(temporary))
+        write(Path(long_path(temporary)))
         if replace:
             os.replace(long_path(temporary), long_path(destination))
         elif os.name == "nt":
@@ -50,7 +51,7 @@ def _atomic_write(destination, write, *, replace=True):
         else:
             os.link(temporary, destination)
     finally:
-        Path(temporary).unlink(missing_ok=True)
+        Path(long_path(temporary)).unlink(missing_ok=True)
 
 
 class CreoFormatLibrary:
@@ -62,7 +63,8 @@ class CreoFormatLibrary:
         digest = _digest(drawing)
         index = self._index(digest)
         try:
-            previous = json.loads(index.read_text(encoding="utf-8"))
+            with safe_open(index, encoding="utf-8") as stream:
+                previous = json.load(stream)
         except FileNotFoundError:
             previous = []
         names = {}
@@ -74,7 +76,7 @@ class CreoFormatLibrary:
             if source_text:
                 source = Path(source_text).resolve()
                 source_name = format_name(source.name)
-                if source_name and _format_key(source_name) == _format_key(name) and source.is_file():
+                if source_name and _format_key(source_name) == _format_key(name) and safe_isfile(source):
                     if _FORMAT.fullmatch(name).group(2) and name.casefold() != source_name.casefold():
                         source = None
                     if source is not None:
@@ -97,13 +99,13 @@ class CreoFormatLibrary:
         # Keep each native iteration under its original filename. A case-only
         # spelling difference must identify the same library file on Windows.
         destination = self.files / source.name.casefold()
-        if not destination.is_file():
+        if not safe_isfile(destination):
             try:
                 _atomic_write(destination, lambda path: safe_copy2(source, path), replace=False)
                 return destination
             except FileExistsError:
                 pass
-        if not source.samefile(destination) and _digest(source) != _digest(destination):
+        if not os.path.samefile(long_path(source), long_path(destination)) and _digest(source) != _digest(destination):
             raise ValueError(
                 f"The shared library already contains different contents for {source.name}. "
                 "Save a new Creo format iteration to register it."
@@ -112,7 +114,8 @@ class CreoFormatLibrary:
 
     def materialize(self, digest, directory, *, loaded=(), source_dirs=()):
         try:
-            names = json.loads(self._index(digest).read_text(encoding="utf-8"))
+            with safe_open(self._index(digest), encoding="utf-8") as stream:
+                names = json.load(stream)
         except FileNotFoundError:
             return {"format_metadata_known": False, "format_paths": [], "missing_formats": []}
         directory = Path(directory)

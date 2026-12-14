@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 from core.services.commit_service import CommitService
 from core.services.merge_service import MergeService
+from utils import ensure_dir_exists, safe_open
 
 
 class CreoOutputManifestTests(unittest.TestCase):
@@ -18,14 +19,17 @@ class CreoOutputManifestTests(unittest.TestCase):
 
     def stage(self, name, contents, kind, cad_id, *, preserve=False, revision=""):
         source = self.root / name
-        source.write_bytes(contents)
+        ensure_dir_exists(source.parent)
+        with safe_open(source, "wb") as stream:
+            stream.write(contents)
         rows = self.service._normalize_engineering_attachments([{
             "part_id": 11, "cad_document_id": cad_id, "file_type": kind, "path": str(source),
             "preserve_filename": preserve, "revision": revision}])
         self.service._write_engineering_attachment_manifest(str(self.destination), rows, {11}, "creo-commit")
 
     def manifest(self):
-        return json.loads((self.destination / "_engineering_attachments" / "manifest.json").read_text())["attachments"]
+        with safe_open(self.destination / "_engineering_attachments" / "manifest.json", encoding="utf-8") as stream:
+            return json.load(stream)["attachments"]
 
     def test_batch_append_preserves_pdf_and_step_outputs_as_frozen_copies(self):
         self.stage("drawing.pdf", b"%PDF-1.7 geometry", "PDF", 2)
@@ -81,6 +85,16 @@ class CreoOutputManifestTests(unittest.TestCase):
         self.assertEqual("D3", stored["revision"])
         self.assertEqual(b"%PDF test", stored["bytes"])
         merge._copy_with_legacy_engineering_name.assert_not_called()
+
+    def test_attachment_staging_and_approval_accept_long_input_and_commit_paths(self):
+        deep = Path(*(["engineering-folder-" + "x" * 52] * 4))
+        self.destination = self.root / "project" / deep / "commits" / "designer" / "Check-in_creo-commit"
+        self.stage(Path("generated") / deep / "drawing.pdf", b"%PDF test", "PDF", 2, preserve=True)
+        self.stage(Path("generated") / deep / "model.step", b"ISO-10303-21;", "STEP", 1, preserve=True)
+        prepared = MergeService._read_commit_attachments(str(self.destination))
+        self.assertGreater(len(str(self.destination)), 260)
+        self.assertEqual({"drawing.pdf", "model.step"}, {row["filename"] for row, _part_id, _path in prepared})
+        self.assertTrue(all(len(path) > 260 for _row, _part_id, path in prepared))
 
 
 if __name__ == "__main__":

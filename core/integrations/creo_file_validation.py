@@ -2,6 +2,8 @@
 
 import re
 
+from utils import safe_open
+
 
 _HEADER_BY_EXTENSION = {"prt": b"PART", "asm": b"ASSEMBLY", "drw": b"DRAWING"}
 _HEADER = re.compile(rb"^#UGC:\d+\s+(PART|ASSEMBLY|DRAWING)\b")
@@ -13,7 +15,7 @@ def is_native_creo_file(path, extension=None):
     if extension not in _HEADER_BY_EXTENSION:
         return False
     try:
-        with open(path, "rb") as stream:
+        with safe_open(path, "rb") as stream:
             header = stream.read(128)
     except OSError:
         return False

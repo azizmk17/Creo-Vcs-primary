@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import os
 import re
-import shutil
 import tempfile
 from datetime import datetime
 import uuid
@@ -31,12 +30,16 @@ from utils import (
     is_creo_file,
     get_version_number,
     ensure_dir_exists,
+    long_path,
     safe_copy2,
     safe_exists,
     safe_getsize,
     safe_isdir,
+    safe_listdir,
     safe_open,
+    safe_remove,
     safe_rmtree,
+    shared_temp_file,
 )
 class PendingCommitConflict(ValueError):
     """A check-in needs an explicit decision about existing Pending files."""
@@ -942,16 +945,14 @@ class CommitService(BaseService):
             # Phase 2: copy/process all files. No DB rows are visible until every staged file succeeds.
             for item in commit_plan:
                 if safe_exists(item["dest_path"]):
-                    fd, backup = tempfile.mkstemp(
-                        prefix=".nexus-pending-backup-", dir=commit_user_dir
-                    )
+                    fd, backup = shared_temp_file(commit_user_dir, prefix=".nexus-pending-backup-")
                     os.close(fd)
                     destination_backups[item["dest_path"]] = (True, backup)
                     try:
-                        shutil.copy2(item["dest_path"], backup)
+                        safe_copy2(item["dest_path"], backup)
                     except Exception:
                         try:
-                            os.remove(backup)
+                            safe_remove(backup)
                         except OSError:
                             pass
                         destination_backups[item["dest_path"]] = (True, None)
@@ -1155,7 +1156,7 @@ class CommitService(BaseService):
                         and safe_exists(old_path)
                     ):
                         try:
-                            os.remove(old_path)
+                            safe_remove(old_path)
                         except OSError:
                             pass
                     try:
@@ -1165,8 +1166,8 @@ class CommitService(BaseService):
                         )
                         if safe_isdir(old_dir) and not old_commit_rows:
                             safe_rmtree(old_dir)
-                        elif safe_isdir(old_dir) and not os.listdir(old_dir):
-                            os.rmdir(old_dir)
+                        elif safe_isdir(old_dir) and not safe_listdir(old_dir):
+                            os.rmdir(long_path(old_dir))
                     except OSError:
                         pass
 
@@ -1178,7 +1179,7 @@ class CommitService(BaseService):
             for _existed, backup in destination_backups.values():
                 if backup and safe_exists(backup):
                     try:
-                        os.remove(backup)
+                        safe_remove(backup)
                     except OSError:
                         pass
         except Exception as e:
@@ -1187,7 +1188,7 @@ class CommitService(BaseService):
                     with safe_open(output_manifest, "wb") as handle:
                         handle.write(previous_output_manifest)
                 elif safe_exists(output_manifest):
-                    os.remove(output_manifest)
+                    safe_remove(output_manifest)
             if inserted_any and requested_commit_id:
                 try:
                     self.commit_repository.hard_delete_rows(inserted_row_ids)
@@ -1201,9 +1202,9 @@ class CommitService(BaseService):
             for destination, (existed, backup) in destination_backups.items():
                 try:
                     if backup and safe_exists(backup):
-                        os.replace(backup, destination)
+                        os.replace(long_path(backup), long_path(destination))
                     elif not existed and safe_exists(destination):
-                        os.remove(destination)
+                        safe_remove(destination)
                 except OSError:
                     pass
             if not requested_commit_id:
