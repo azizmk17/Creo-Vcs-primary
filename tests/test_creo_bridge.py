@@ -277,6 +277,32 @@ class CreoBridgeTransportTests(unittest.TestCase):
 
 
 class CreoBridgeControllerTests(unittest.TestCase):
+    def test_workspace_drawing_can_be_staged_after_reviewing_omitted_model(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "machine.drw.1"
+            source.write_bytes(b"#UGC:2 DRAWING test")
+            service = Mock()
+            service.commit_repository.get_pending_commit_by_base_filename.return_value = None
+            service.user_service.get_user_by_id.return_value = SimpleNamespace(username="designer")
+            service.commit_file.return_value = {"commit_id": "drawing-commit"}
+            self.controller._commit_service_factory = lambda: service
+            self.controller.project_service.get_project_by_id = lambda _: {"id": 9, "working_directory": folder}
+            self.repo.documents[5] = {**self.repo.documents[1], "id": 5, "file_name": "machine.drw",
+                                      "category": "DRAWING", "drawing_owner_cad_document_id": 1}
+            self.workspace_service.manifest_entries[5] = {"baseline_cad_revision": "", "baseline_cad_iteration": 0}
+            self.workspace_service.local_rows = [{"cad_document_id": 5, "modified": True}]
+
+            plan = self.controller.checkin_plan({"workspace_id": "workspace-one", "cad_document_ids": [5],
+                                                  "review_dependency_warnings": True})
+            self.assertEqual([], plan["pdm_conflicts"])
+            self.assertEqual("DRAWING_MODEL_NOT_SELECTED", plan["dependency_warnings"][0]["code"])
+            with patch.object(self.controller, "_workspace_source_path", return_value=source):
+                self.controller.checkin(5, {"workspace_id": "workspace-one", "note": "Changes",
+                    "batch_cad_document_ids": [5],
+                    "accepted_dependency_warnings": [plan["dependency_warnings"][0]["id"]]})
+            self.assertEqual([str(source)], service.commit_file.call_args.args[1])
+            self.assertEqual([5], service.commit_file.call_args.kwargs["drawings_with_reviewed_model_omission"])
+
     def test_workspace_checkin_passes_generated_outputs_to_normal_commit_attachments(self):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / "machine.asm.2"
@@ -630,6 +656,14 @@ class CreoBridgeControllerTests(unittest.TestCase):
         self.assertEqual(
             dependency_conflict["default_action"], "ADD_REQUIRED_OBJECTS"
         )
+        service = Mock()
+        service.commit_repository.get_pending_commit_by_base_filename.return_value = None
+        self.controller._commit_service_factory = lambda: service
+        plan = self.controller.checkin_plan({"workspace_id": "workspace-one", "cad_document_ids": [1],
+                                              "review_dependency_warnings": True})
+        self.assertEqual([], plan["pdm_conflicts"])
+        self.assertEqual({"MODIFIED_DEPENDENCY_NOT_SELECTED", "MISSING_REQUIRED_DEPENDENCY"},
+                         {warning["code"] for warning in plan["dependency_warnings"]})
 
     def test_checkin_preflight_blocks_out_of_date_workspace_baseline(self):
         self.repo.documents[1].update({"revision": "B", "iteration": 2})

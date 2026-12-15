@@ -94,7 +94,7 @@ public final class NexusDialogs {
             && ((Integer) value).intValue() == JOptionPane.YES_OPTION;
     }
 
-    public static boolean confirmMasterCheckin(String summary, List<String> warnings) {
+    public static boolean confirmCheckinWarnings(String summary, List<String> warnings, boolean masterMode) {
         JTextArea details = new JTextArea("Warnings\n\n" + joinWarnings(warnings)
             + "\n\n" + summary, 14, 66);
         details.setEditable(false);
@@ -111,7 +111,7 @@ public final class NexusDialogs {
             JOptionPane.WARNING_MESSAGE, JOptionPane.DEFAULT_OPTION, null,
             new Object[] {proceed, cancel}, cancel
         );
-        return proceed.equals(show(pane, "Master Mode Check In"));
+        return proceed.equals(show(pane, masterMode ? "Master Mode Check In" : "Check-In Warnings"));
     }
 
     private static String joinWarnings(List<String> warnings) {

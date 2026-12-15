@@ -681,6 +681,7 @@ class CreoBridgeController:
         workspace: dict,
         workspace_service,
         allow_published_model: bool = False,
+        allow_omitted_model: bool = False,
     ) -> int | None:
         if str(document.get("category") or "").upper() != "DRAWING":
             return None
@@ -700,6 +701,10 @@ class CreoBridgeController:
             if parsed > 0:
                 batch_ids.add(parsed)
         model = self._pdm_service().repo.get_cad_document(model_id) or {}
+        if (model_id not in batch_ids and allow_omitted_model
+                and int(model.get("project_id") or 0) == int(document["project_id"])
+                and Path(str(model.get("file_name") or "")).suffix.casefold() in {".prt", ".asm"}):
+            return model_id
         if model_id not in batch_ids and allow_published_model and self._has_published_drawing_model(document, model):
             return model_id
         if model_id not in batch_ids:
@@ -765,6 +770,7 @@ class CreoBridgeController:
         project_id: int,
         master_mode: bool = False,
         explicit_skips=(),
+        review_dependencies: bool = False,
     ) -> list[dict]:
         selected_ids = set()
         for value in cad_document_ids or []:
@@ -903,18 +909,18 @@ class CreoBridgeController:
                         severity=severity,
                         related_cad_document_ids=[drawing_model_id],
                     ))
-                    if not master_mode or not self._has_published_drawing_model(document, model):
+                    if not review_dependencies and (not master_mode or not self._has_published_drawing_model(document, model)):
                         continue
             dependency_ids = set(self._cad_dependency_ids(cad_id))
             drawing_owner_id = self._drawing_model_id(document)
-            if drawing_owner_id is not None:
+            if drawing_owner_id is not None and (not review_dependencies or drawing_owner_id in selected_ids):
                 dependency_ids.add(drawing_owner_id)
-            if master_mode:
+            if master_mode or review_dependencies:
                 dependency_ids.difference_update(explicit_skips)
             missing = sorted({
                 int(dependency_id)
                 for dependency_id in dependency_ids
-                if int(dependency_id) not in entries
+                if (int(dependency_id) not in entries or (review_dependencies and int(dependency_id) not in local_by_id))
                 and (not master_mode or int(dependency_id) not in selected_ids)
             })
             if missing:
@@ -930,7 +936,7 @@ class CreoBridgeController:
                     severity="BLOCKING",
                     related_cad_document_ids=missing,
                 ))
-                if not master_mode:
+                if not master_mode and not review_dependencies:
                     continue
             modified_not_selected = []
             for dependency_id in sorted(dependency_ids):
@@ -1862,7 +1868,8 @@ class CreoBridgeController:
             if self.permission_repo.user_has_permission(int(user["id"]), "commit", project_id)
         ]}
 
-    def _expand_delegated_sources(self, paths: list, body: dict, project_id: int, master_warnings=None) -> list[str]:
+    def _expand_delegated_sources(self, paths: list, body: dict, project_id: int, master_warnings=None,
+                                  dependency_warnings=None) -> list[str]:
         """Resolve drawing owners and recursive managed/session dependencies before staging."""
         repo = self._pdm_service().repo
         master_mode = master_warnings is not None
@@ -1882,7 +1889,7 @@ class CreoBridgeController:
             logical = CadWorkspaceService.logical_name(source.name).casefold()
             previous = available.get(logical)
             if previous is not None and previous != source:
-                if not master_mode or logical in requested_names:
+                if (not master_mode and dependency_warnings is None) or logical in requested_names:
                     raise BridgeApiError(409, "duplicate_identity", f"Multiple source copies were supplied for {logical}.")
                 ambiguous.add(logical)
             available[logical] = source
@@ -1933,6 +1940,12 @@ class CreoBridgeController:
                 for member in repo.list_cad_members(int(document["id"])) or []:
                     child = repo.get_cad_document(int(member["child_cad_document_id"])) or {}
                     if int(child.get("project_id") or 0) != project_id:
+                        if dependency_warnings is not None:
+                            name = CadWorkspaceService.logical_name(str(child.get("file_name") or "")).casefold()
+                            if name not in explicit_skips:
+                                label = name or "A linked component"
+                                dependency_warnings.add(f"{logical}: {label} is unavailable in this project and will be excluded.")
+                            continue
                         if master_mode:
                             name = child.get("file_name")
                             if name:
@@ -1944,6 +1957,10 @@ class CreoBridgeController:
                     required.append(str(child.get("file_name") or ""))
             for name in required:
                 name = CadWorkspaceService.logical_name(str(name)).casefold()
+                if dependency_warnings is not None:
+                    if name and name not in requested_names and name not in explicit_skips and name != drawing_model_name:
+                        dependency_warnings.add(f"{logical}: Dependency {name} is outside the selection and will be excluded.")
+                    continue
                 if name in seen or (master_mode and name in requested_names):
                     continue
                 if master_mode and (name in skipped or name != drawing_model_name):
@@ -2088,6 +2105,7 @@ class CreoBridgeController:
             actor_id, project_id, project = self._require_delegated_checkin()
             master_mode = self._master_checkin_requested(body, actor_id, project_id)
             master_warnings = set()
+            dependency_warnings = set() if body.get("review_dependency_warnings") is True else None
             service = self._commit_service()
             designer = service.user_service.get_user_by_username(str(body.get("designer") or ""))
             if not designer or not self.permission_repo.user_has_permission(
@@ -2102,7 +2120,8 @@ class CreoBridgeController:
             paths = body.get("paths")
             if not isinstance(paths, list) or not 1 <= len(paths) <= 500:
                 raise BridgeApiError(400, "sources_required", "Select between one and 500 saved Creo files.")
-            paths = self._expand_delegated_sources(paths, body, project_id, master_warnings if master_mode else None)
+            paths = self._expand_delegated_sources(paths, body, project_id, master_warnings if master_mode else None,
+                                                   dependency_warnings)
             explicit_skips = {
                 CadWorkspaceService.logical_name(str(name)).casefold()
                 for name in body.get("explicit_skipped_file_names", body.get("skipped_file_names") or [])
@@ -2113,6 +2132,7 @@ class CreoBridgeController:
             prepared = []
             seen = set()
             uses_published_drawing_model = False
+            drawings_with_omitted_models = []
             duplicates = []
             replacement_commits = set()
             replacements = body.get("pending_replacements") or {}
@@ -2166,6 +2186,12 @@ class CreoBridgeController:
                     owner_id = int(document.get("drawing_owner_cad_document_id") or 0)
                     if owner_id not in seen:
                         model = repo.get_cad_document(owner_id) or {}
+                        if (dependency_warnings is not None
+                                and Path(str(model.get("file_name") or "")).suffix.casefold() in {".prt", ".asm"}):
+                            drawings_with_omitted_models.append(int(document["id"]))
+                            if CadWorkspaceService.logical_name(model["file_name"]).casefold() not in explicit_skips:
+                                dependency_warnings.add(f"{source.name}: Related model {model['file_name']} will be excluded.")
+                            continue
                         if not master_mode or not self._has_published_drawing_model(document, model):
                             raise BridgeApiError(409, "drawing_model_required",
                                                  f"The bound PRT/ASM for {source.name} was not selected. "
@@ -2180,12 +2206,21 @@ class CreoBridgeController:
                     "cad_document_ids": sorted(seen), "designer": str(designer.username),
                     "missing_item_checkouts": missing_items,
                     "master_mode_active": master_mode,
-                    "master_warnings": sorted(master_warnings)}
+                    "master_warnings": sorted(master_warnings),
+                    "dependency_warnings": sorted(dependency_warnings or ()),
+                    "drawings_with_omitted_models": drawings_with_omitted_models}
             expected_ids = body.get("expected_cad_document_ids")
             if expected_ids is not None and sorted(int(value) for value in expected_ids) != sorted(seen):
                 raise BridgeApiError(409, "dependencies_changed", "The dependency set changed after review. Review the session selection again.")
             if plan_only:
                 return plan
+            accepted_dependencies = body.get("accepted_dependency_warnings") or []
+            if dependency_warnings and (
+                not isinstance(accepted_dependencies, list)
+                or any(not isinstance(value, str) for value in accepted_dependencies)
+                or dependency_warnings.difference(accepted_dependencies)
+            ):
+                raise BridgeApiError(409, "dependency_review_required", "Review the dependency warnings to proceed with check-in.")
             accepted = body.get("accepted_master_warnings") or []
             if master_warnings and (
                 not isinstance(accepted, list) or any(not isinstance(value, str) for value in accepted)
@@ -2227,6 +2262,7 @@ class CreoBridgeController:
                 engineering_attachments=attachments,
                 allow_published_drawing_model=uses_published_drawing_model,
                 pending_replacements=replacements if master_mode else None,
+                drawings_with_reviewed_model_omission=drawings_with_omitted_models,
             )
             service.emit_project_event(
                 "commit.staged_from_creo", entity_type="COMMIT", entity_id=result.get("commit_id"),
@@ -2234,7 +2270,8 @@ class CreoBridgeController:
                 payload={"commit_id": result.get("commit_id"), "designer_id": int(designer.id),
                          "item_ids": result.get("affected_part_ids") or [],
                          "cad_document_ids": sorted(seen), "status": "Pending", "source": "CREO_JLINK_DELEGATED",
-                         "accepted_master_warnings": sorted(master_warnings)},
+                         "accepted_master_warnings": sorted(master_warnings),
+                         "dependency_warnings": sorted(dependency_warnings or ())},
             )
             return {"pending_commit": result, "checkin": {"staged": True, "finalized": False},
                     "format_warnings": format_warnings}
@@ -2249,6 +2286,10 @@ class CreoBridgeController:
             if not master_mode:
                 accepted = []
             allow_published_model = f"drawing_model_not_selected:{cad_document_id}" in accepted
+            dependency_warnings = body.get("accepted_dependency_warnings") or []
+            if not isinstance(dependency_warnings, list) or any(not isinstance(value, str) for value in dependency_warnings):
+                raise BridgeApiError(400, "invalid_dependency_warnings", "Invalid dependency warning selection.")
+            allow_omitted_model = f"drawing_model_not_selected:{cad_document_id}" in dependency_warnings
             _uid, _pid, _project_row, document = self._document(cad_document_id)
             if document.get("checked_out_by") is None or int(document["checked_out_by"]) != user_id:
                 raise BridgeApiError(
@@ -2272,6 +2313,7 @@ class CreoBridgeController:
                 workspace,
                 workspace_service,
                 allow_published_model=allow_published_model,
+                allow_omitted_model=allow_omitted_model,
             )
             manifest_entries = self._workspace_manifest_entries(
                 workspace_service, str(workspace["id"])
@@ -2346,6 +2388,7 @@ class CreoBridgeController:
                     engineering_attachments=attachments,
                     review_batch_cad_ids=body.get("batch_cad_document_ids") or (),
                     allow_published_drawing_model=allow_published_model,
+                    drawings_with_reviewed_model_omission=[cad_document_id] if allow_omitted_model else (),
                 )
             except ValueError as exc:
                 message = str(exc)
@@ -2364,6 +2407,7 @@ class CreoBridgeController:
                     "status": "Pending",
                     "source": "CREO_JLINK",
                     "accepted_master_warnings": accepted,
+                    "accepted_dependency_warnings": dependency_warnings,
                 },
             )
             return {
@@ -2383,10 +2427,11 @@ class CreoBridgeController:
         user_id, project_id, _project = self._require_commit_permission()
         master_mode = self._master_checkin_requested(body, user_id, project_id)
         commit_service = self._commit_service()
+        review_dependencies = body.get("review_dependency_warnings") is True
         skipped_cad_ids = body.get("skipped_cad_document_ids") or []
         explicit_skips = {
             cad_id for cad_id in skipped_cad_ids if type(cad_id) is int and cad_id > 0
-        } if master_mode and isinstance(skipped_cad_ids, list) else set()
+        } if isinstance(skipped_cad_ids, list) else set()
         requested_ids = []
         for value in body.get("cad_document_ids") or []:
             try:
@@ -2410,7 +2455,36 @@ class CreoBridgeController:
                 int(project_id),
                 master_mode=master_mode,
                 explicit_skips=explicit_skips,
+                review_dependencies=review_dependencies,
             )
+        dependency_warnings = []
+        if review_dependencies:
+            remaining = []
+            repo = self._pdm_service().repo
+            descriptions = {
+                "DRAWING_MODEL_NOT_SELECTED": "The related PRT/ASM is outside the selection. Proceeding stages the drawing only.",
+                "MISSING_REQUIRED_DEPENDENCY": "Required dependencies are missing from the workspace and will be excluded.",
+                "MODIFIED_DEPENDENCY_NOT_SELECTED": "Modified dependencies are outside the selection and will be excluded.",
+            }
+            for conflict in pdm_conflicts:
+                code = conflict["code"]
+                if code not in descriptions:
+                    remaining.append(conflict)
+                    continue
+                related = conflict["related_cad_document_ids"]
+                if code == "DRAWING_MODEL_NOT_SELECTED":
+                    model = repo.get_cad_document(related[0]) or {}
+                    if (int(model.get("project_id") or 0) != project_id
+                            or Path(str(model.get("file_name") or "")).suffix.casefold() not in {".prt", ".asm"}):
+                        remaining.append(conflict)
+                        continue
+                visible = [value for value in related if value not in explicit_skips]
+                names = ", ".join(str((repo.get_cad_document(value) or {}).get("file_name") or "Unknown CAD")
+                                  for value in visible)
+                dependency_warnings.append({**conflict,
+                    "description": descriptions[code] + (f" ({names})" if names else ""),
+                    "severity": "WARNING", "show_warning": bool(visible)})
+            pdm_conflicts = remaining
         master_warnings = []
         if master_mode:
             remaining = []
@@ -2502,6 +2576,7 @@ class CreoBridgeController:
             "conflicts": conflicts,
             "pdm_conflicts": pdm_conflicts,
             "master_warnings": master_warnings,
+            "dependency_warnings": dependency_warnings,
             "missing_item_checkouts": self._cad_item_checkouts(prepared, int(user_id), self._bom_service()) if prepared else [],
             "event": {
                 "type": "CHECKIN_PREFLIGHT",

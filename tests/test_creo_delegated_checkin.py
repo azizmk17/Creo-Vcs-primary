@@ -183,6 +183,29 @@ class DelegatedCheckinTests(unittest.TestCase):
         self.source.unlink()
         self.assert_blocked("dependency_source_required")
 
+    def test_missing_drawing_model_can_be_omitted_after_review(self):
+        drawing = self.add_drawing()
+        self.source.unlink()
+        self.body["review_dependency_warnings"] = True
+        plan = self.controller.delegated_checkin(self.body, plan_only=True)
+        self.assertIn("bracket.prt", plan["dependency_warnings"][0])
+        self.assert_blocked("dependency_review_required")
+
+        self.body["accepted_dependency_warnings"] = plan["dependency_warnings"]
+        self.submit()
+        self.assertEqual([str(drawing.resolve())], self.service.commit_file.call_args.args[1])
+        self.assertEqual([2], self.service.commit_file.call_args.kwargs["drawings_with_reviewed_model_omission"])
+        self.assertEqual([2], [call.args[0] for call in self.bom.checkout_pdm_cad_document.call_args_list])
+
+    def test_skip_keeps_related_drawing_model_out_of_commit_without_a_warning(self):
+        drawing = self.add_drawing()
+        self.body.update(review_dependency_warnings=True, explicit_skipped_file_names=["bracket.prt"],
+                         available_paths=[str(self.source)])
+        plan = self.controller.delegated_checkin(self.body, plan_only=True)
+        self.assertEqual([], plan["dependency_warnings"])
+        self.submit()
+        self.assertEqual([str(drawing.resolve())], self.service.commit_file.call_args.args[1])
+
     def test_session_source_can_resolve_dependency_in_another_directory(self):
         drawing = self.add_drawing()
         folder = self.root / "models"

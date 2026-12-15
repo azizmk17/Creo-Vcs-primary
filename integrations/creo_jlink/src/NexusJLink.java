@@ -1686,7 +1686,7 @@ public class NexusJLink {
             NexusDialogs.info("No CAD Documents were selected.", "Nexus Check In");
             return;
         }
-        List<String> structureWarnings = masterMode ? new ArrayList<String>() : null;
+        List<String> structureWarnings = new ArrayList<String>();
         Map<String, Object> creoMetadata = captureCreoStructure(
             selectedNewCandidates, selectedChoices, structureWarnings, explicitSkippedNames, skippedUnmanagedNames
         );
@@ -1955,6 +1955,21 @@ public class NexusJLink {
             }
             accepted.add(MiniJson.text(warning, "id"));
         }
+        Map<Integer, List<String>> dependencyWarningsByCad = new LinkedHashMap<Integer, List<String>>();
+        for (Object value : MiniJson.array(plan.get("dependency_warnings"))) {
+            Map<String, Object> warning = MiniJson.object(value);
+            Integer cadId = Integer.valueOf(MiniJson.integer(warning, "cad_document_id"));
+            if (!selectedChoices.containsKey(cadId)) continue;
+            if (!Boolean.FALSE.equals(warning.get("show_warning"))) {
+                masterWarnings.add(MiniJson.text(warning, "file_name") + ": " + MiniJson.text(warning, "description"));
+            }
+            List<String> accepted = dependencyWarningsByCad.get(cadId);
+            if (accepted == null) {
+                accepted = new ArrayList<String>();
+                dependencyWarningsByCad.put(cadId, accepted);
+            }
+            accepted.add(MiniJson.text(warning, "id"));
+        }
         List<Object> reviewedDependencies = new ArrayList<Object>();
         boolean stageStructure = true;
         Map<String, Object> reviewSnapshot = filterCreoStructure(
@@ -1971,7 +1986,7 @@ public class NexusJLink {
                 reviewedDependencies = MiniJson.array(review.get("dependencies"));
                 if (!confirmStructureReview(review)) return;
             } catch (NexusApiException error) {
-                if (!masterMode || !"cad_structure_conflict".equals(error.getCode())) throw error;
+                if (!"cad_structure_conflict".equals(error.getCode())) throw error;
                 stageStructure = false;
                 masterWarnings.add("CAD relationships could not be reviewed: " + error.getMessage()
                     + "\nProceeding stages the CAD files and keeps the current Nexus relationships.");
@@ -1988,19 +2003,24 @@ public class NexusJLink {
         List<Integer> checkinBatch = new ArrayList<Integer>(selectedChoices.keySet());
         Map<Integer, Model> outputModels = new LinkedHashMap<Integer, Model>();
         for (CheckinChoice choice : stagingChoices) {
-            Model model = choice.loaded == null ? loadCheckinOutputModel(MiniJson.text(choice.localFile, "path")) : choice.loaded.model;
-            outputModels.put(Integer.valueOf(MiniJson.integer(choice.status, "id")), model);
+            Integer cadId = Integer.valueOf(MiniJson.integer(choice.status, "id"));
+            try {
+                Model model = choice.loaded == null ? loadCheckinOutputModel(MiniJson.text(choice.localFile, "path")) : choice.loaded.model;
+                outputModels.put(cadId, model);
+            } catch (Exception error) {
+                if (!dependencyWarningsByCad.containsKey(cadId)) throw error;
+                masterWarnings.add(choice.fileName() + ": Creo could not load the file for export. The saved CAD can still be staged. " + error);
+            }
         }
-        if (masterMode) {
-            if (!masterWarnings.isEmpty() && !NexusDialogs.confirmMasterCheckin(
-                "Review the warnings for the selected CAD. Proceeding stages the files for normal approval.",
-                masterWarnings)) return;
-            if (!activeMasterMode(api.getContext())) return;
-        }
+        if (!masterWarnings.isEmpty() && !NexusDialogs.confirmCheckinWarnings(
+            "Review the warnings for the selected CAD. Proceeding stages the files for normal approval.",
+            masterWarnings, masterMode)) return;
+        if (masterMode && !activeMasterMode(api.getContext())) return;
         for (Model model : outputModels.values()) {
             if (model.GetIsModified()) saveCheckinModel(model, new File(MiniJson.text(workspace, "path")), false);
         }
-        List<Map<String, Object>> generatedOutputs = confirmCheckinOutputs(outputModels, masterMode);
+        List<Map<String, Object>> generatedOutputs = confirmCheckinOutputs(outputModels, masterMode,
+            !dependencyWarningsByCad.isEmpty() || !structureWarnings.isEmpty() || !stageStructure);
         if (generatedOutputs == null) return;
         if (masterMode && !activeMasterMode(api.getContext())) return;
         List<String> formatWarnings = new ArrayList<String>();
@@ -2035,7 +2055,8 @@ public class NexusJLink {
                 cadOutputs,
                 acceptedWarningsByCad.get(Integer.valueOf(cadId)),
                 checkoutItemIds,
-                drawingFormats
+                drawingFormats,
+                dependencyWarningsByCad.get(Integer.valueOf(cadId))
             );
             addFormatWarnings(result, formatWarnings);
             Map<String, Object> pending = MiniJson.object(result.get("pending_commit"));
@@ -2199,6 +2220,7 @@ public class NexusJLink {
         body.put("available_paths", availablePaths);
         body.put("dependencies", dependencies);
         body.put("master_mode", Boolean.valueOf(masterMode));
+        body.put("review_dependency_warnings", Boolean.TRUE);
         body.put("explicit_skipped_file_names", new ArrayList<String>(explicitSkippedNames));
         Set<String> localWarnings = new LinkedHashSet<String>();
         Map<String, Object> plan = planDelegatedCheckin(body, paths, dependencies, skippedNames,
@@ -2244,6 +2266,8 @@ public class NexusJLink {
         }
         List<String> masterWarnings = new ArrayList<String>();
         List<Object> acceptedWarnings = MiniJson.array(plan.get("master_warnings"));
+        List<Object> acceptedDependencyWarnings = MiniJson.array(plan.get("dependency_warnings"));
+        for (Object warning : acceptedDependencyWarnings) masterWarnings.add(String.valueOf(warning));
         for (Object warning : acceptedWarnings) masterWarnings.add(String.valueOf(warning));
         if (masterMode && !MiniJson.bool(plan, "master_mode_active") && acceptedWarnings.isEmpty()) {
             masterWarnings.addAll(localWarnings);
@@ -2264,10 +2288,11 @@ public class NexusJLink {
         }
         summary.append("\nNexus will acquire missing CAD and Item checkouts, save modified session models, and stage one Pending commit.");
         summary.append("\nIf saving or staging fails, acquired checkouts remain available for correction and retry.");
-        if (masterMode && !masterWarnings.isEmpty()) {
-            if (!NexusDialogs.confirmMasterCheckin(summary.toString(), masterWarnings)) return;
-            body.put("accepted_master_warnings", acceptedWarnings);
+        if (!masterWarnings.isEmpty()) {
+            if (!NexusDialogs.confirmCheckinWarnings(summary.toString(), masterWarnings, masterMode)) return;
         } else if (!NexusDialogs.confirmScrollable(summary.toString(), "Review Required Dependencies", JOptionPane.QUESTION_MESSAGE)) return;
+        body.put("accepted_master_warnings", acceptedWarnings);
+        body.put("accepted_dependency_warnings", acceptedDependencyWarnings);
         if (masterMode && !activeMasterMode(api.getContext())) return;
         Map<String, Object> checkedOut = api.delegatedSessionCheckin("checkout", body);
         List<String> finalPaths = new ArrayList<String>();
@@ -2298,24 +2323,25 @@ public class NexusJLink {
         // Saved Creo models may have advanced their numeric file suffix.
         body.put("paths", finalPaths);
         body.put("available_paths", finalPaths);
-        if (masterMode) {
-            Map<String, Object> refreshed = planDelegatedCheckin(body, finalPaths, dependencies, skippedNames,
-                explicitSkippedNames, true, localWarnings);
-            if (!MiniJson.array(refreshed.get("pending_duplicates")).isEmpty()) {
-                throw new IllegalStateException("A pending copy changed while Creo was saving. Reopen Check In to review it.");
-            }
-            List<Object> currentWarnings = MiniJson.array(refreshed.get("master_warnings"));
-            Set<String> newWarnings = new LinkedHashSet<String>();
-            for (Object warning : currentWarnings) newWarnings.add(String.valueOf(warning));
-            if (!MiniJson.bool(refreshed, "master_mode_active") && currentWarnings.isEmpty()) {
-                newWarnings.addAll(localWarnings);
-            }
-            newWarnings.removeAll(masterWarnings);
-            if (!newWarnings.isEmpty() && !NexusDialogs.confirmMasterCheckin(
-                "Creo reported these additional warnings after saving. Proceed with the reviewed CAD files?",
-                new ArrayList<String>(newWarnings))) return;
-            body.put("accepted_master_warnings", currentWarnings);
+        Map<String, Object> refreshed = planDelegatedCheckin(body, finalPaths, dependencies, skippedNames,
+            explicitSkippedNames, masterMode, localWarnings);
+        if (!MiniJson.array(refreshed.get("pending_duplicates")).isEmpty()) {
+            throw new IllegalStateException("A pending copy changed while Creo was saving. Reopen Check In to review it.");
         }
+        List<Object> currentWarnings = MiniJson.array(refreshed.get("master_warnings"));
+        List<Object> currentDependencyWarnings = MiniJson.array(refreshed.get("dependency_warnings"));
+        Set<String> newWarnings = new LinkedHashSet<String>();
+        for (Object warning : currentWarnings) newWarnings.add(String.valueOf(warning));
+        for (Object warning : currentDependencyWarnings) newWarnings.add(String.valueOf(warning));
+        if (masterMode && !MiniJson.bool(refreshed, "master_mode_active") && currentWarnings.isEmpty()) {
+            newWarnings.addAll(localWarnings);
+        }
+        newWarnings.removeAll(masterWarnings);
+        if (!newWarnings.isEmpty() && !NexusDialogs.confirmCheckinWarnings(
+            "Creo reported these additional warnings after saving. Proceed with the reviewed CAD files?",
+            new ArrayList<String>(newWarnings), masterMode)) return;
+        body.put("accepted_master_warnings", currentWarnings);
+        body.put("accepted_dependency_warnings", currentDependencyWarnings);
         Map<Integer, Model> outputModels = new LinkedHashMap<Integer, Model>();
         for (String path : finalPaths) {
             String name = logicalCreoFileName(new File(path).getName()).toLowerCase(java.util.Locale.ROOT);
@@ -2323,7 +2349,9 @@ public class NexusJLink {
             Model model = info == null ? loadCheckinOutputModel(path) : info.model;
             outputModels.put(Integer.valueOf(MiniJson.integer(api.resolveCad(name), "id")), model);
         }
-        List<Map<String, Object>> outputs = confirmCheckinOutputs(outputModels, masterMode);
+        List<Map<String, Object>> outputs = confirmCheckinOutputs(outputModels, masterMode,
+            !currentDependencyWarnings.isEmpty()
+                || !MiniJson.array(refreshed.get("drawings_with_omitted_models")).isEmpty());
         if (outputs == null) return;
         if (masterMode && !activeMasterMode(api.getContext())) return;
         body.put("generated_outputs", outputs);
@@ -2449,7 +2477,9 @@ public class NexusJLink {
         return model;
     }
 
-    private static List<Map<String, Object>> confirmCheckinOutputs(Map<Integer, Model> models, boolean masterMode) throws Exception {
+    private static List<Map<String, Object>> confirmCheckinOutputs(Map<Integer, Model> models, boolean masterMode,
+        boolean dependencyIssues) throws Exception {
+        if (models.isEmpty()) return Collections.emptyList();
         Map<String, Object> targets = api.checkinOutputTargets(new ArrayList<Integer>(models.keySet()));
         Set<Integer> attachable = new LinkedHashSet<Integer>();
         for (Object value : MiniJson.array(targets.get("cad_document_ids"))) attachable.add(Integer.valueOf(jsonInteger(value)));
@@ -2458,7 +2488,7 @@ public class NexusJLink {
             Model model = models.get(Integer.valueOf(jsonInteger(value)));
             if (model != null) unassociated.add(logicalModelFileName(model));
         }
-        List<String> warnings = masterMode ? new ArrayList<String>() : null;
+        List<String> warnings = masterMode || dependencyIssues ? new ArrayList<String>() : null;
         if (!unassociated.isEmpty()) {
             String message = "These CAD Documents have no associated Item for attaching PDF/STEP outputs:\n\n"
                 + joinList(unassociated, "\n");
@@ -2470,14 +2500,14 @@ public class NexusJLink {
         try {
             outputs = NexusDeliverableExporter.exportForCheckin(session, models, attachable, warnings);
         } catch (Exception error) {
-            if (!masterMode) throw error;
+            if (warnings == null) throw error;
             warnings.add("Creo could not prepare PDF/STEP attachments: " + error.toString());
             outputs = new ArrayList<Map<String, Object>>();
         } finally {
             localExportActive = false;
         }
-        if (masterMode && !warnings.isEmpty() && !NexusDialogs.confirmMasterCheckin(
-            "Proceed with native CAD and the attachments that were generated successfully?", warnings)) return null;
+        if (warnings != null && !warnings.isEmpty() && !NexusDialogs.confirmCheckinWarnings(
+            "Proceed with native CAD and the attachments that were generated successfully?", warnings, masterMode)) return null;
         return outputs;
     }
 
@@ -2557,7 +2587,9 @@ public class NexusJLink {
             Dependency dependency = dependencies.get(index);
             if (dependency == null || dependency.GetDepModel() == null) continue;
             ModelDescriptor descriptor = dependency.GetDepModel();
-            Model child = session.GetModelFromDescr(descriptor);
+            Model child = null;
+            try { child = session.GetModelFromDescr(descriptor); }
+            catch (com.ptc.pfc.pfcExceptions.XToolkitNotFound unloaded) { }
             String name = (child == null
                 ? delegatedDescriptorFileName(descriptor)
                 : delegatedModelFileName(delegatedGenericModel(child))).toLowerCase(java.util.Locale.ROOT);
@@ -2855,8 +2887,18 @@ public class NexusJLink {
                     for (int featureIndex = 0; featureIndex < features.getarraysize(); featureIndex++) {
                         Feature feature = features.get(featureIndex);
                         ComponentFeat component = (ComponentFeat) feature;
+                        ModelDescriptor componentDescriptor = null;
+                        try { componentDescriptor = component.GetModelDescr(); }
+                        catch (com.ptc.pfc.pfcExceptions.XToolkitNotFound unavailable) { }
+                        if (componentDescriptor == null) {
+                            if (selectedAssembly && workspaceAssembly) {
+                                reportStructureWarning(warnings, "Creo could not identify a component in " + fileName);
+                                complete = false;
+                            }
+                            continue;
+                        }
                         String childName = logicalCreoFileName(
-                            component.GetModelDescr().GetFileName()
+                            componentDescriptor.GetFileName()
                         ).toLowerCase();
                         if ((!selectedAssembly || !workspaceAssembly)
                             && (!selectedNames.contains(childName) || !workspaceDirectory)) continue;

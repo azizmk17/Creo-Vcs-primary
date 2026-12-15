@@ -206,13 +206,13 @@ public class NexusApiClient {
         List<Integer> batchCadDocumentIds
     ) throws Exception {
         return checkinWithOutputs(cadId, workspaceId, path, note, targetCommitId, duplicateAction, batchCadDocumentIds,
-            null, null, null, null);
+            null, null, null, null, null);
     }
 
     public Map<String, Object> checkinWithOutputs(int cadId, String workspaceId, String path, String note,
         String targetCommitId, String duplicateAction, List<Integer> batchCadDocumentIds,
         List<Map<String, Object>> outputs, List<String> acceptedMasterWarnings, List<Integer> checkoutItemIds,
-        Map<String, Object> formats) throws Exception {
+        Map<String, Object> formats, List<String> acceptedDependencyWarnings) throws Exception {
         Map<String, Object> body = new LinkedHashMap<String, Object>();
         body.put("workspace_id", workspaceId);
         body.put("path", path == null ? "" : path);
@@ -222,6 +222,7 @@ public class NexusApiClient {
         body.put("batch_cad_document_ids", batchCadDocumentIds);
         if (outputs != null) body.put("generated_outputs", outputs);
         if (formats != null) body.put("drawing_formats", formats);
+        if (acceptedDependencyWarnings != null) body.put("accepted_dependency_warnings", acceptedDependencyWarnings);
         if (checkoutItemIds != null) {
             body.put("master_mode", Boolean.TRUE);
             body.put("accepted_master_warnings", acceptedMasterWarnings);
@@ -236,9 +237,10 @@ public class NexusApiClient {
         Map<String, Object> body = new LinkedHashMap<String, Object>();
         body.put("cad_document_ids", cadDocumentIds);
         body.put("workspace_id", workspaceId == null ? "" : workspaceId);
+        body.put("review_dependency_warnings", Boolean.TRUE);
+        body.put("skipped_cad_document_ids", skippedCadIds);
         if (masterMode) {
             body.put("master_mode", Boolean.TRUE);
-            body.put("skipped_cad_document_ids", skippedCadIds);
         }
         return request("POST", "/checkin/plan", body);
     }

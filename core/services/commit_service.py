@@ -592,6 +592,7 @@ class CommitService(BaseService):
         review_batch_cad_ids=(),
         allow_published_drawing_model: bool = False,
         pending_replacements=None,
+        drawings_with_reviewed_model_omission=(),
     ):
         if allow_published_drawing_model and not PermissionRepository().user_has_permission(
             int(self.session.user_id or 0), "merge", int(self.session.project_id)
@@ -873,11 +874,17 @@ class CommitService(BaseService):
             for row in commit_plan
             if row.get("cad_document_id") is not None
         }
+        reviewed_drawing_ids = set(drawings_with_reviewed_model_omission)
         for row in commit_plan:
             owner_id = row.get("drawing_owner_cad_document_id")
             if owner_id is None or int(owner_id) in planned_cad_ids:
                 continue
             owner_document = self.pdm_service.repo.get_cad_document(int(owner_id))
+            if (row["cad_document_id"] in reviewed_drawing_ids and owner_document
+                    and int(owner_document.get("project_id") or 0) == int(self.session.project_id)
+                    and os.path.splitext(self._clean_creo_file_name(owner_document.get("file_name") or ""))[1].lower()
+                    in {".prt", ".asm"}):
+                continue
             owner_file_name = self._clean_creo_file_name(
                 str((owner_document or {}).get("file_name") or "")
             )
